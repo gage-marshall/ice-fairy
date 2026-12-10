@@ -1,0 +1,76 @@
+/*
+ * A tiny GPU runtime for disc programs: 320x240 NTSC, double buffered, primitives in a DMA linked
+ * list, our own font as a 4bpp texture. Interrupts are masked (I_MASK = 0) and VSync is polled, so
+ * nothing here needs the BIOS once the program is running.
+ */
+typedef unsigned long u32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+
+#define SCREEN_W 320
+#define SCREEN_H 240
+
+/* colours are 0xBBGGRR, as the GPU takes them; RGB() reads naturally */
+#define RGB(r, g, b) ((u32)(b) << 16 | (u32)(g) << 8 | (u32)(r))
+
+/* blend modes (the GPU's ABR): -1 opaque */
+#define BLEND_NONE  (-1)
+#define BLEND_HALF  0           /* B/2 + F/2 */
+#define BLEND_ADD   1           /* B + F */
+#define BLEND_SUB   2           /* B - F */
+#define BLEND_QUART 3           /* B + F/4 */
+
+/* glyph codes for the font's symbols. newscc has no string-literal concatenation, so inside a
+   string write the octal escape itself ("1 + 1 = \200"); these are for whole-string use */
+#define CH_NINE     "\200"
+#define CH_CROSS    "\201"
+#define CH_CIRCLE   "\202"
+#define CH_FLAKE    "\203"
+#define CH_UPDOWN   "\204"
+#define CH_CURSOR   "\205"
+#define CH_SQUARE   "\206"
+#define CH_TRIANGLE "\207"
+
+void gpu_init(void);
+void frame_begin(u32 clear);    /* start a frame in the back buffer, cleared to a colour */
+void frame_end(void);           /* send it, wait for the GPU and VSync, show it */
+extern u32 frame_count;
+/* the last frame's timing in scanlines (root counter 1 on hblank; 263 lines = one NTSC frame):
+   building primitives (frame_begin to frame_end) and the GPU drawing them */
+extern u32 frame_cpu_lines, frame_gpu_lines;
+extern u32 boot_imask;          /* the interrupt mask the BIOS left us, before gpu_init cleared it */
+
+extern void (*gpu_idle)(void);  /* called while waiting for the GPU or VSync (CD streaming) */
+void upload(int x, int y, int w, int h, u32 *data);    /* to VRAM; w in halfwords, w*h/2 words a multiple of 16 */
+/* a 4bpp texture as a screen rectangle (w <= 256: one texture page, starting at vram_x, a multiple of 64) */
+void sprite4(int x, int y, int w, int h, int vram_x, int vram_y, int clut_x, int clut_y);
+
+int gpu_version(void);          /* 2: 208-pin GPU; 0: the old 160-pin one */
+
+u32 *prim(int words);           /* reserve a primitive in this frame's list */
+void blend_mode(int mode);      /* for untextured semi-transparent primitives */
+
+void quad_grad(int x0, int y0, int x1, int y1, u32 c0, u32 c1, u32 c2, u32 c3, int blend);
+void rect(int x, int y, int w, int h, u32 c, int blend);
+void rect_vgrad(int x, int y, int w, int h, u32 top, u32 bottom, int blend);
+void rect_hgrad(int x, int y, int w, int h, u32 left, u32 right, int blend);
+void tri(int x0, int y0, int x1, int y1, int x2, int y2, u32 c, int blend);
+void tri_grad(int x0, int y0, int x1, int y1, int x2, int y2, u32 c0, u32 c1, u32 c2, int blend);
+void ellipse(int cx, int cy, int rx, int ry, u32 c, u32 edge, int blend);     /* filled, gouraud to the edge */
+
+/* text: returns the width in pixels. scale >= 1; colours: top and bottom of the glyphs (a gradient,
+   0x80 per channel = the texture's own white... 0xFF brightens); wave: pixels of sine bob per glyph */
+int text(int x, int y, char *s, int scale, u32 top, u32 bottom, int blend);
+int text_wave(int x, int y, char *s, int scale, u32 top, u32 bottom, int blend, int amp, int phase);
+int text_width(char *s, int scale);
+int char_width(int c, int scale);       /* advance of one glyph, spacing included */
+void clip_rect(int x, int y, int w, int h);
+void clip_reset(void);
+void text_outline(int x, int y, char *s, int scale, u32 top, u32 bottom, u32 edge, int amp, int phase);
+/* one glyph as an arbitrary quad (rotation, squash): corners top-left, top-right, bottom-left, bottom-right */
+void glyph_quad(int ch, int *xy, u32 c, int blend);
+
+int isin(int a);                /* a in 256ths of a turn, result scaled by 4096 */
+int icos(int a);
+u32 rnd(void);
+u32 lerp_rgb(u32 a, u32 b, int t);     /* t: 0..256 */

@@ -1,0 +1,469 @@
+diff --git a/Makefile b/Makefile
+index 84a33d7..d717fb9 100644
+--- a/Makefile
++++ b/Makefile
+@@ -142,6 +142,11 @@ LDFLAGS += $(LDFLAGS_$(BUILD)) -pthread
+ LD := $(CXX)
+ 
+ SRCS += $(call rwildcard,src/,*.cc)
++# PSX-PIO pipe board: the board firmware's own window/link code (src/core/fw -> psx-parallel-board/fw/src),
++# on the pico-sdk/TinyUSB stand-ins in src/core/fwshim (see pipe-cart.cc)
++SRCS += src/core/fw/window.c src/core/fw/link.c
++objs/$(BUILD)/src/core/fw/%.o: CPPFLAGS += -Isrc/core/fwshim -Isrc/core/fw -DPIPE_EMULATOR=1
++deps/$(BUILD)/src/core/fw/%.dep: CPPFLAGS += -Isrc/core/fwshim -Isrc/core/fw -DPIPE_EMULATOR=1
+ # src/mips is the nugget submodule, built by its own makefiles with the MIPS
+ # toolchain. Globbing it here compiles its sources for the host as well.
+ SRCS := $(filter-out src/mips/%,$(SRCS))
+diff --git a/src/core/commandline.cc b/src/core/commandline.cc
+index 4e05b51..62491c4 100644
+--- a/src/core/commandline.cc
++++ b/src/core/commandline.cc
+@@ -103,6 +103,8 @@ constexpr Option c_options[] = {
+     {"gdb", Kind::Switch, "Enable the GDB server."},
+     {"no-gdb", Kind::Switch, "Disable the GDB server."},
+     {"gdb-port", Kind::Number, "Port for the GDB server."},
++    {"pipe", Kind::Switch, "Emulate the PSX-PIO pipe board on EXP1 and listen for its host."},
++    {"pipe-port", Kind::Number, "TCP port for the pipe board host link (default 6698)."},
+     {"webserver", Kind::Switch, "Enable the web server."},
+     {"no-webserver", Kind::Switch, "Disable the web server."},
+     {"webserver-port", Kind::Number, "Port for the web server."},
+diff --git a/src/core/fw b/src/core/fw
+new file mode 120000
+index 0000000..8a22d20
+--- /dev/null
++++ b/src/core/fw
+@@ -0,0 +1 @@
++../../../../fw/src
+\ No newline at end of file
+diff --git a/src/core/fwshim/pico/bootrom.h b/src/core/fwshim/pico/bootrom.h
+new file mode 100644
+index 0000000..43894c7
+--- /dev/null
++++ b/src/core/fwshim/pico/bootrom.h
+@@ -0,0 +1,9 @@
++#pragma once
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++void reset_usb_boot(uint32_t gpio_mask, uint32_t disable_interface_mask);  /* no-op in the shim */
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/core/fwshim/pico/time.h b/src/core/fwshim/pico/time.h
+new file mode 100644
+index 0000000..b0cb2f2
+--- /dev/null
++++ b/src/core/fwshim/pico/time.h
+@@ -0,0 +1,11 @@
++/* The firmware's pico-sdk dependencies, provided by the emulator shim (pipe-cart.cc). */
++#pragma once
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++uint64_t time_us_64(void);              /* emulated microseconds */
++void sleep_ms(uint32_t ms);             /* no-op */
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/core/fwshim/tusb.h b/src/core/fwshim/tusb.h
+new file mode 100644
+index 0000000..a48a3f2
+--- /dev/null
++++ b/src/core/fwshim/tusb.h
+@@ -0,0 +1,18 @@
++/* The TinyUSB CDC calls the firmware's link.c makes, mapped onto the shim's TCP connection (pipe-cart.cc). */
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++bool tud_init(uint8_t rhport);
++void tud_task(void);
++bool tud_cdc_connected(void);
++uint32_t tud_cdc_available(void);
++uint32_t tud_cdc_read(void *buffer, uint32_t bufsize);
++uint32_t tud_cdc_write_available(void);
++uint32_t tud_cdc_write(const void *buffer, uint32_t bufsize);
++uint32_t tud_cdc_write_flush(void);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/core/pipe-cart.cc b/src/core/pipe-cart.cc
+new file mode 100644
+index 0000000..d412047
+--- /dev/null
++++ b/src/core/pipe-cart.cc
+@@ -0,0 +1,163 @@
++/***************************************************************************
++ *   PSX-PIO "pipe" board, emulated on EXP1. See pipe-cart.h.              *
++ *                                                                         *
++ *   The firmware's window.c / link.c run unmodified on top of the glue    *
++ *   below, which stands in for fw/src/bus.c (the RP2350's bus code),      *
++ *   TinyUSB's CDC calls and the pico-sdk clock.                           *
++ ***************************************************************************/
++
++#include "core/pipe-cart.h"
++
++#include <cstring>
++
++#include "core/psxemulator.h"
++#include "core/psxmem.h"
++#include "core/r3000a.h"
++#include "core/system.h"
++
++extern "C" {
++#include "core/fw/bus.h"
++#include "core/fw/pipe.h"
++}
++
++namespace {
++PCSX::PipeCart* cart() { return PCSX::g_emulator->m_pipeCart.get(); }
++}  // namespace
++
++// ------------------------------------------------------------------------------- fw/src/bus.h
++
++extern "C" void bus_init(void) {}
++
++extern "C" void bus_set_byte(uint32_t off, uint8_t v) { cart()->m_window[off & (WIN_SIZE - 1)] = v; }
++
++extern "C" void bus_set_bytes(uint32_t off, const uint8_t* p, uint32_t n) {
++    while (n--) bus_set_byte(off++, *p++);
++}
++
++extern "C" uint32_t bus_take_writes(uint32_t* out, uint32_t max) {
++    auto& q = cart()->m_writes;
++    uint32_t n = 0;
++    while (!q.empty() && n < max) {
++        out[n++] = q.front();
++        q.pop_front();
++    }
++    return n;
++}
++
++extern "C" uint32_t bus_write_overflows(void) { return 0; }
++
++extern "C" void bus_drive_reset(int asserted) {
++    auto* c = cart();
++    if (c->m_resetAsserted && !asserted) c->m_resetPending = true;  // released: the console reboots
++    c->m_resetAsserted = asserted;
++}
++
++extern "C" void bus_drive_irq10(int asserted) {
++    auto* c = cart();
++    if (asserted && !c->m_irqAsserted) PCSX::g_emulator->m_mem->setIRQ(0x400);  // a falling edge on /IRQ10
++    c->m_irqAsserted = asserted;
++}
++
++extern "C" int bus_reset_line_low(void) { return cart()->m_resetAsserted || cart()->m_resetPending; }
++
++// ------------------------------------------------------------------------------- pico-sdk / TinyUSB
++
++extern "C" uint64_t time_us_64(void) {
++    if (!PCSX::g_emulator->m_cpu) return 0;  // before the emulator is fully up
++    return PCSX::g_emulator->m_cpu->m_regs.cycle * 1000000ULL / PCSX::g_emulator->m_psxClockSpeed;
++}
++extern "C" void sleep_ms(uint32_t) {}
++extern "C" void reset_usb_boot(uint32_t, uint32_t) {}
++
++extern "C" bool tud_init(uint8_t) { return true; }
++extern "C" void tud_task(void) {}
++extern "C" bool tud_cdc_connected(void) { return bool(cart()->m_conn); }
++extern "C" uint32_t tud_cdc_available(void) {
++    auto& c = cart()->m_conn;
++    return c ? uint32_t(c->size()) : 0;
++}
++extern "C" uint32_t tud_cdc_read(void* buffer, uint32_t size) {
++    auto& c = cart()->m_conn;
++    if (!c) return 0;
++    ssize_t got = c->read(buffer, size);
++    return got > 0 ? uint32_t(got) : 0;
++}
++extern "C" uint32_t tud_cdc_write_available(void) { return cart()->m_conn ? 64 * 1024 : 0; }
++extern "C" uint32_t tud_cdc_write(const void* buffer, uint32_t size) {
++    auto& c = cart()->m_conn;
++    if (c) c->write(buffer, size);
++    return size;
++}
++extern "C" uint32_t tud_cdc_write_flush(void) { return 0; }
++
++// the logic analyzer is hardware only: CAPTURE gets an error reply
++extern "C" bool cap_start(uint8_t, uint32_t, uint32_t) { return false; }
++extern "C" void cap_poll(void) {}
++
++// ------------------------------------------------------------------------------- the board
++
++PCSX::PipeCart::PipeCart() : Network::Server("Pipe Cart"), m_listener(g_system->m_eventBus) {
++    m_listener.listen<Events::GPU::VSync>([this](const auto&) {
++        if (!m_enabled) return;
++        run();
++        if (m_resetPending) {   // never inside a bus access: only here, between frames
++            m_resetPending = false;
++            g_system->softReset();
++            run();              // the firmware notices the console running again
++        }
++    });
++    m_listener.listen<Events::Quitting>([this](const auto&) {
++        if (isRunning()) stop();
++    });
++}
++
++void PCSX::PipeCart::enable(int port) {
++    m_enabled = true;
++    // Behave like hardware: guest exceptions go to the guest's handlers (the monitor reports crashes),
++    // never to an emulator pause that would also stop the host link.
++    g_emulator->settings.get<Emulator::SettingDebugSettings>().get<Emulator::DebugSettings::FirstChanceException>() = 0;
++    start(g_system->getLoop(), port);
++    g_system->printf("Pipe cart: listening for the host on port %i (board firmware: fw/src)\n", port);
++}
++
++void PCSX::PipeCart::run() {
++    if (m_inRun) return;
++    m_inRun = true;
++    if (!m_fwStarted) {         // the firmware's power-up, once the emulator is running
++        m_fwStarted = true;
++        win_init();
++        link_init();
++    }
++    if (m_conn && (m_conn->failed() || m_conn->eof())) {
++        g_system->printf("Pipe cart: host disconnected\n");
++        m_conn.reset();
++    }
++    win_poll();
++    link_poll();
++    m_inRun = false;
++}
++
++uint8_t PCSX::PipeCart::read8(uint32_t address) {
++    uint32_t off = address & (WIN_SIZE - 1);
++    if (!m_fwStarted || off == 0xc10 || off == 0xc14) run();  // software spinning on rx_head / tx_limit: keep the link moving
++    return m_window[off];
++}
++
++void PCSX::PipeCart::write8(uint32_t address, uint8_t value) {
++    uint32_t off = address & (WIN_SIZE - 1);
++    m_writes.push_back(off << 8 | value);
++    // the RP2350's core 0 drains writes continuously; register writes take effect before the next access
++    if (off < 0x1000 || m_writes.size() >= 256) run();
++}
++
++void PCSX::PipeCart::onConnection(IO<File> connection) {
++    if (m_conn) m_conn->close();  // one host at a time; the newest wins
++    m_conn = connection;
++    g_system->printf("Pipe cart: host connected\n");
++    run();
++}
++
++void PCSX::PipeCart::onStopped() {
++    if (m_conn) m_conn->close();
++    m_conn.reset();
++}
+diff --git a/src/core/pipe-cart.h b/src/core/pipe-cart.h
+new file mode 100644
+index 0000000..6f1223e
+--- /dev/null
++++ b/src/core/pipe-cart.h
+@@ -0,0 +1,71 @@
++/***************************************************************************
++ *   PSX-PIO "pipe" board, emulated on EXP1.                               *
++ *                                                                         *
++ *   The window and link logic is the board firmware's own code            *
++ *   (psx-parallel-board fw/src/window.c and link.c, compiled into Redux   *
++ *   through src/core/fw). This class is only the board around it: the     *
++ *   EXP1 bus (an 8 KB array the PSX reads, a queue of its writes), the    *
++ *   USB link (a TCP connection), /RESET, /IRQ10 and the clock.            *
++ ***************************************************************************/
++
++#pragma once
++
++#include <cstdint>
++#include <deque>
++
++#include "support/eventbus.h"
++#include "support/file.h"
++#include "support/network.h"
++
++namespace PCSX {
++
++class PipeCart : public Network::Server {
++  public:
++    PipeCart();
++
++    // Turn the device on and listen for the host on `port`. Off by default: Redux behaves as stock.
++    void enable(int port);
++    bool enabled() const { return m_enabled; }
++
++    // EXP1 = physical 0x1F000000..0x1F7FFFFF. The 8 KB window mirrors across it.
++    static bool inWindow(uint32_t address) { return (address & 0x1f800000) == 0x1f000000; }
++
++    uint8_t read8(uint32_t address);
++    uint16_t read16(uint32_t address) { return read8(address) | (read8(address + 1) << 8); }
++    uint32_t read32(uint32_t address) {
++        return read8(address) | (read8(address + 1) << 8) | (read8(address + 2) << 16) |
++               (uint32_t(read8(address + 3)) << 24);
++    }
++    void write8(uint32_t address, uint8_t value);
++    void write16(uint32_t address, uint16_t value) {
++        write8(address, value);
++        write8(address + 1, value >> 8);
++    }
++    void write32(uint32_t address, uint32_t value) {
++        write8(address, value);
++        write8(address + 1, value >> 8);
++        write8(address + 2, value >> 16);
++        write8(address + 3, value >> 24);
++    }
++
++    // the board around the firmware (called from the C glue)
++    uint8_t m_window[0x2000] = {};          // what the PSX reads (bus_set_byte)
++    std::deque<uint32_t> m_writes;          // what the PSX wrote: offset << 8 | byte (bus_take_writes)
++    IO<File> m_conn;                        // the "USB" link
++    bool m_resetAsserted = false;
++    bool m_resetPending = false;            // released: reset the emulated console at the next vsync
++    bool m_irqAsserted = false;
++    void run();                             // one pass of the firmware's main loop
++
++  protected:
++    void onConnection(IO<File> connection) override;
++    void onStopped() override;
++
++  private:
++    bool m_enabled = false;
++    bool m_inRun = false;
++    bool m_fwStarted = false;
++    EventBus::Listener m_listener;
++};
++
++}  // namespace PCSX
+diff --git a/src/core/psxemulator.cc b/src/core/psxemulator.cc
+index 9e4a45c..82c0bd6 100644
+--- a/src/core/psxemulator.cc
++++ b/src/core/psxemulator.cc
+@@ -40,6 +40,7 @@
+ #include "core/patchmanager.h"
+ #include "core/pcsxlua.h"
+ #include "core/pio-cart.h"
++#include "core/pipe-cart.h"
+ #include "core/r3000a.h"
+ #include "core/ramlogger.h"
+ #include "core/shmdisplay.h"
+@@ -113,6 +114,7 @@ PCSX::Emulator::Emulator()
+       m_pads(PCSX::Pads::factory()),
+       m_patchManager(new PatchManager()),
+       m_pioCart(new PCSX::PIOCart),
++      m_pipeCart(new PCSX::PipeCart),
+       m_profiler(new PCSX::Profiler()),
+       m_sio(new PCSX::SIO()),
+       m_sio1(new PCSX::SIO1()),
+diff --git a/src/core/psxemulator.h b/src/core/psxemulator.h
+index b3d1e7c..ddf2b11 100644
+--- a/src/core/psxemulator.h
++++ b/src/core/psxemulator.h
+@@ -76,6 +76,7 @@ class Counters;
+ class CpuTrace;
+ class Debug;
+ class GdbServer;
++class PipeCart;
+ class GPU;
+ class GPUDumper;
+ class GPUDumpPlayer;
+@@ -392,6 +393,7 @@ class Emulator {
+     std::unique_ptr<Pads> m_pads;
+     std::unique_ptr<PatchManager> m_patchManager;
+     std::unique_ptr<PIOCart> m_pioCart;
++    std::unique_ptr<PipeCart> m_pipeCart;
+     std::unique_ptr<Profiler> m_profiler;
+     std::unique_ptr<R3000Acpu> m_cpu;
+     std::unique_ptr<SIO> m_sio;
+diff --git a/src/core/psxmem.cc b/src/core/psxmem.cc
+index 24e7f21..6ebf11f 100644
+--- a/src/core/psxmem.cc
++++ b/src/core/psxmem.cc
+@@ -26,6 +26,7 @@
+ 
+ #include "core/alloc-tracker.h"
+ #include "core/pio-cart.h"
++#include "core/pipe-cart.h"
+ #include "core/psxhw.h"
+ #include "core/r3000a.h"
+ #include "mips-common/util/encoder.hh"
+@@ -335,6 +336,8 @@ uint8_t PCSX::Memory::read8(uint32_t address) {
+         } else {
+             return g_emulator->m_hw->read8(address);
+         }
++    } else if (g_emulator->m_pipeCart->enabled() && PipeCart::inWindow(address)) {
++        return g_emulator->m_pipeCart->read8(address);
+     } else if ((page & 0x1fff) >= 0x1f00 && (page & 0x1fff) < 0x1f80 && pioConnected) {
+         return g_emulator->m_pioCart->read8(address);
+     } else if (sendReadToLua(address, 1)) {
+@@ -388,6 +391,8 @@ uint16_t PCSX::Memory::read16(uint32_t address) {
+         } else {
+             return g_emulator->m_hw->read16(address);
+         }
++    } else if (g_emulator->m_pipeCart->enabled() && PipeCart::inWindow(address)) {
++        return g_emulator->m_pipeCart->read8(address);
+     } else if ((page & 0x1fff) >= 0x1f00 && (page & 0x1fff) < 0x1f80 && pioConnected) {
+         return g_emulator->m_pioCart->read8(address);
+     } else if (sendReadToLua(address, 2)) {
+@@ -472,6 +477,8 @@ uint32_t PCSX::Memory::read32(uint32_t address, ReadType readType) {
+         } else {
+             return g_emulator->m_hw->read32(address);
+         }
++    } else if (g_emulator->m_pipeCart->enabled() && PipeCart::inWindow(address)) {
++        return g_emulator->m_pipeCart->read32(address);
+     } else if ((page & 0x1fff) >= 0x1f00 && (page & 0x1fff) < 0x1f80 && pioConnected) {
+         return g_emulator->m_pioCart->read32(address);
+     } else if (address == 0xfffe0130) {
+@@ -597,6 +604,8 @@ void PCSX::Memory::write8(uint32_t address, uint32_t value) {
+         } else {
+             g_emulator->m_hw->write8(address, value);
+         }
++    } else if (g_emulator->m_pipeCart->enabled() && PipeCart::inWindow(address)) {
++        g_emulator->m_pipeCart->write8(address, value);
+     } else if ((page & 0x1fff) >= 0x1f00 && (page & 0x1fff) < 0x1f80 && pioConnected) {
+         g_emulator->m_pioCart->write8(address, value);
+     } else if (sendWriteToLua(address, 1, value)) {
+@@ -643,6 +652,8 @@ void PCSX::Memory::write16(uint32_t address, uint32_t value) {
+         } else {
+             g_emulator->m_hw->write16(address, value);
+         }
++    } else if (g_emulator->m_pipeCart->enabled() && PipeCart::inWindow(address)) {
++        g_emulator->m_pipeCart->write16(address, value);
+     } else if ((page & 0x1fff) >= 0x1f00 && (page & 0x1fff) < 0x1f80 && pioConnected) {
+         g_emulator->m_pioCart->write16(address, value);
+     } else if (sendWriteToLua(address, 2, value)) {
+@@ -689,6 +700,8 @@ void PCSX::Memory::write32(uint32_t address, uint32_t value) {
+         } else {
+             g_emulator->m_hw->write32(address, value);
+         }
++    } else if (g_emulator->m_pipeCart->enabled() && PipeCart::inWindow(address)) {
++        g_emulator->m_pipeCart->write32(address, value);
+     } else if ((page & 0x1fff) >= 0x1f00 && (page & 0x1fff) < 0x1f80 && pioConnected) {
+         g_emulator->m_pioCart->write32(address, value);
+     } else if (address == 0xfffe0130) {
+diff --git a/src/main/main.cc b/src/main/main.cc
+index 3f7ad26..23bf281 100644
+--- a/src/main/main.cc
++++ b/src/main/main.cc
+@@ -39,6 +39,7 @@
+ #include "core/guest-command.h"
+ #include "core/logger.h"
+ #include "core/psxemulator.h"
++#include "core/pipe-cart.h"
+ #include "core/r3000a.h"
+ #include "core/sio.h"
+ #include "core/sstate.h"
+@@ -431,6 +432,11 @@ int pcsxMain(int argc, char **argv) {
+             debugSettings.get<PCSX::Emulator::DebugSettings::GdbServerPort>() = args.number("gdb-port").value();
+         }
+ 
++        // PSX-PIO pipe board on EXP1 (psx-parallel-board docs/protocol.md): -pipe [-pipe-port N]
++        if (args.has("pipe") || args.number("pipe-port")) {
++            PCSX::g_emulator->m_pipeCart->enable(args.number("pipe-port").value_or(6698));
++        }
++
+         if (args.has("webserver")) {
+             debugSettings.get<PCSX::Emulator::DebugSettings::WebServer>() = true;
+         }

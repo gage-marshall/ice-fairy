@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "psx": {
+      "command": "./tools/psx-mcp",
+      "env": { "PSX_LINK": "tcp:localhost:6698" }
+    }
+  }
+}

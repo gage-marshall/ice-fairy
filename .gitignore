@@ -1,0 +1,16 @@
+# build outputs (psx/build.sh, fw/build.sh, the disc tools)
+build/
+__pycache__/
+.venv/
+
+# fetched or cloned by the build scripts
+fw/.toolchain/
+emu/pcsx-redux/
+
+# local state
+.DS_Store
+.claude/settings.local.json
+hw/*.kicad_prl
+hw/*-backups/
+hw/fp-info-cache
+*.mcd

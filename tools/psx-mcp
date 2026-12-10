@@ -1,0 +1,4 @@
+#!/bin/sh
+# MCP server for the PSX-PIO pipe (stdio). PSX_LINK=tcp:localhost:6698 (shim, default) or serial:/dev/cu.usbmodemXXXX
+cd "$(dirname "$0")/.."
+PYTHONPATH=tools exec .venv/bin/python -m psxpipe.mcp_server

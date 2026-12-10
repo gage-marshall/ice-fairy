@@ -1,0 +1,479 @@
+"""Host side of the PSX-PIO pipe: board operations (L2), messages (L3), and the monitor (docs/monitor.md).
+
+One Psx object owns one link. It keeps the console output, board events and monitor messages as they
+arrive, streams pages to the board on demand, and exposes the operations the MCP server and the CLI use.
+"""
+import os
+import struct
+import threading
+import time
+import zlib
+
+from .link import Link, LinkError
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BUILD = os.path.join(ROOT, "build", "psx")
+
+PAGE = 4096
+PAYLOAD_PAGE0 = 0xB0070000      # stage 0 loads the monitor from here
+DATA_PAGE0 = 0x10000000         # bulk streams (EXEs, pokes) start here
+RING = 1024
+
+# L3 / monitor message types (psx/mon/mon.h)
+MON_HELLO, MON_ACK, MON_DATA, MON_STOP, MON_EXEC = 0x0400, 0x0401, 0x0402, 0x0403, 0x0404
+MON_PING, MON_PEEK, MON_POKE, MON_POKE_PAGES = 0x0410, 0x0411, 0x0412, 0x0413
+MON_HALT, MON_CONT, MON_REGS, MON_SETREG, MON_VRAM, MON_BREAK = 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A
+STOP_REASONS = {1: "halted", 2: "break instruction", 3: "crash", 4: "hardware breakpoint", 5: "registers"}
+ACK_ERRORS = {1: "a page never arrived", 2: "not a valid PS-X EXE", 3: "a program is running (reset first)",
+              4: "no program is stopped", 5: "unknown command"}
+EV_STAGE0 = {0x53540000: "stage 0 started", 0x53540001: "stage 0 done", 0x535400F0: "stage 0: no board",
+             0x535400F1: "stage 0: payload page missing", 0x535400F2: "stage 0: bad payload header",
+             0x4D4E0001: "monitor up"}
+
+REG_NAMES = ["reason", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+             "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra",
+             "hi", "lo", "epc", "cause", "sr", "badvaddr"]
+EXC_CODES = {0: "interrupt", 4: "address error (load/fetch)", 5: "address error (store)", 6: "bus error (fetch)",
+             7: "bus error (data)", 8: "syscall", 9: "break", 10: "reserved instruction", 11: "coprocessor unusable",
+             12: "arithmetic overflow"}
+
+
+class PsxError(Exception):
+    pass
+
+
+class Stop:
+    def __init__(self, reason, frame):
+        self.reason = reason
+        self.regs = dict(zip(REG_NAMES, frame))
+
+    def describe(self):
+        r = self.regs
+        code = (r["cause"] >> 2) & 31
+        lines = [f"{STOP_REASONS.get(self.reason, self.reason)} at pc={r['epc']:08x}"
+                 f" (cause: {EXC_CODES.get(code, code)}{', in branch delay slot' if r['cause'] >> 31 else ''})"]
+        if code in (4, 5, 6, 7):
+            lines.append(f"bad address: {r['badvaddr']:08x}")
+        names = REG_NAMES[1:32]
+        for i in range(0, len(names), 4):
+            lines.append("  ".join(f"{n:>3}={r[n]:08x}" for n in names[i:i + 4]))
+        lines.append(f" hi={r['hi']:08x}   lo={r['lo']:08x}   sr={r['sr']:08x}  cause={r['cause']:08x}")
+        return "\n".join(lines)
+
+
+class Psx:
+    def __init__(self, url):
+        self.url = url
+        self.link = None
+        self._cv = threading.Condition()
+        self.tty = bytearray()          # unread console output
+        self.log = bytearray()          # all console output this session
+        self.events = []                # (reg, value, time_us)
+        self.console_running = None
+        self.monitor = None             # MON_HELLO payload once up
+        self.stops = []                 # monitor STOPs not yet consumed
+        self.last_stop = None
+        self._msgs = []                 # L3 messages (type, tag, payload) waiting for a reader
+        self._stream = bytearray()
+        self._rx_head = 0               # bytes we have put in the RX ring
+        self._rx_tail = 0               # what the PSX has consumed (from RX_TAIL events)
+        self._tag = 0
+        self._streams = {}              # first page id -> data, staged on demand
+        self._staged = set()
+        self.capacity = 96
+        self.board = None
+        self.started = False            # a program has been started since the last reset
+        self._capture = {}
+        self.overflows = 0
+
+    # ---------------------------------------------------------------------------------- link
+
+    def connect(self):
+        if self.link and self.link.alive:
+            return
+        self.link = Link(self.url, self._on_async)
+        fw, proto, pages, flags = struct.unpack("<IIII", self.link.request(0x01)[:16])
+        self.capacity = pages
+        self.board = {"firmware": fw, "protocol": proto, "pages": pages, "emulator": bool(flags & 1),
+                      "chip": "emulator" if flags & 1 else "RP2040" if flags & 2 else "RP2350"}
+
+    def close(self):
+        if self.link:
+            self.link.close()
+        self.link = None
+
+    def _on_async(self, op, body):
+        with self._cv:
+            if op == 0x82:                                  # TTY
+                text = body.replace(b"\r", b"")
+                self.tty += text
+                self.log += text
+            elif op == 0x81:                                # STREAM bytes: L3 messages
+                self._stream += body
+                self._parse_stream()
+            elif op == 0x83:                                # EVENT
+                reg, val, t = struct.unpack("<III", body)
+                self.events.append((reg, val, t))
+                if reg == 0x0F04:
+                    self._rx_tail = val
+                elif reg in (0x0F00, 0x80000F00):           # page request/miss: keep the stream ahead
+                    threading.Thread(target=self._feed, args=(val,), daemon=True).start()
+            elif op == 0x85:                                # CAPTURE_DATA: u32 offset, samples
+                off = struct.unpack_from("<I", body)[0]
+                self._capture[off] = body[4:]
+            elif op == 0x86:
+                self.overflows = struct.unpack("<I", body[:4])[0]
+            elif op == 0x84:
+                self.console_running = bool(body[0])
+                if not body[0]:
+                    self.monitor = None
+            self._cv.notify_all()
+
+    def _parse_stream(self):
+        while len(self._stream) >= 8:
+            typ, tag, n = struct.unpack_from("<HHI", self._stream)
+            total = 8 + n + (-n % 4)
+            if len(self._stream) < total:
+                return
+            payload = bytes(self._stream[8:8 + n])
+            del self._stream[:total]
+            if typ == MON_HELLO:
+                self.monitor = dict(zip(("version", "base", "end"), struct.unpack("<III", payload[:12])))
+            elif typ == MON_STOP:
+                vals = struct.unpack("<" + "I" * (len(payload) // 4), payload)
+                stop = Stop(vals[0], vals[1:])
+                self.last_stop = stop
+                self.stops.append(stop)
+            self._msgs.append((typ, tag, payload))
+
+    def wait(self, cond, timeout):
+        end = time.time() + timeout
+        with self._cv:
+            while not cond():
+                left = end - time.time()
+                if left <= 0:
+                    return False
+                self._cv.wait(left)
+            return True
+
+    # ---------------------------------------------------------------------------------- pages
+
+    def _put_page(self, pid, data):
+        if pid in self._staged:
+            return
+        if len(self._staged) >= self.capacity:
+            raise PsxError("board page store full")
+        self.link.request(0x03, struct.pack("<I", pid) + data.ljust(PAGE, b"\0"))
+        self._staged.add(pid)
+
+    def _drop(self, ids):
+        ids = [i for i in ids if i in self._staged]
+        for i in range(0, len(ids), 256):
+            self.link.request(0x04, struct.pack(f"<{len(ids[i:i + 256])}I", *ids[i:i + 256]))
+        self._staged.difference_update(ids)
+
+    def _feed(self, pid):
+        """A page was requested: stage it and the next ones, drop the ones behind it."""
+        for first, data in list(self._streams.items()):
+            npages = (len(data) + PAGE - 1) // PAGE
+            if first <= pid < first + npages:
+                self._drop([p for p in range(first, pid - 1)])
+                window = max(4, self.capacity // 2 - 4)
+                for p in range(pid, min(first + npages, pid + window)):
+                    try:
+                        self._put_page(p, data[(p - first) * PAGE:(p - first + 1) * PAGE])
+                    except (PsxError, LinkError):
+                        break
+                return
+
+    def stream(self, first, data):
+        """Make `data` available as pages first, first+1, ...: staged now as far as room allows, the rest on demand."""
+        self._streams[first] = data
+        self._feed(first)
+
+    def end_stream(self, first):
+        data = self._streams.pop(first, b"")
+        self._drop(list(range(first, first + (len(data) + PAGE - 1) // PAGE)))
+
+    # ---------------------------------------------------------------------------------- L3
+
+    def send(self, typ, payload=b""):
+        self._tag = self._tag % 0xFFFF + 1
+        tag = self._tag
+        msg = struct.pack("<HHI", typ, tag, len(payload)) + payload
+        msg += b"\0" * (-len(msg) % 4)
+        if len(msg) > RING:
+            raise PsxError("message too large for the RX ring")
+        if not self.wait(lambda: RING - (self._rx_head - self._rx_tail) >= len(msg), 5):
+            raise PsxError("the PSX is not draining the RX ring (monitor not running, or the program masked it)")
+        self.link.request(0x05, msg)
+        self._rx_head += len(msg)
+        return tag
+
+    def take(self, pred, timeout, what="a reply from the monitor"):
+        """Remove and return the first L3 message matching pred, waiting up to timeout."""
+        found = []
+
+        def match():
+            for m in self._msgs:
+                if pred(m):
+                    self._msgs.remove(m)
+                    found.append(m)
+                    return True
+            return False
+        if not self.wait(match, timeout):
+            raise PsxError(f"timed out waiting for {what}")
+        return found[0]
+
+    def call(self, typ, payload=b"", timeout=5.0, expect=MON_ACK):
+        """Send a monitor request; return (type, payload) of its reply. A non-zero ACK status raises."""
+        tag = self.send(typ, payload)
+        t, _, body = self.take(lambda m: m[1] == tag and m[0] in (expect, MON_ACK), timeout)
+        if t == MON_ACK and typ != MON_PING:
+            code = struct.unpack("<I", body[:4])[0]
+            if code:
+                raise PsxError(ACK_ERRORS.get(code, f"monitor error {code}"))
+        return t, body
+
+    # ---------------------------------------------------------------------------------- console control
+
+    def read_tty(self, clear=True):
+        with self._cv:
+            out = self.tty.decode(errors="replace")
+            if clear:
+                self.tty.clear()
+            return out
+
+    def reset(self, wait_monitor=True, timeout=15):
+        self.connect()
+        with self._cv:
+            self.monitor = None
+            self._msgs.clear()
+            self._stream.clear()
+            self.stops.clear()
+            self._rx_head = self._rx_tail = 0
+        self.link.request(0x06, struct.pack("<H", 50))
+        self.started = False
+        if wait_monitor and not self.wait(lambda: self.monitor is not None, timeout):
+            stage = [EV_STAGE0[v] for r, v, t in self.events[-8:] if r == 0x0F10 and v in EV_STAGE0]
+            raise PsxError("the monitor did not come up after reset"
+                           + (f" (last: {stage[-1]})" if stage else " (stage 0 never ran: is a boot image loaded?)"))
+        self._rx_head = self._rx_tail = 0
+        with self._cv:
+            for r, v, t in reversed(self.events):
+                if r == 0x0F04:
+                    self._rx_head = self._rx_tail = v
+                    break
+        return self.monitor
+
+    def load_monitor(self, stage0=None, monitor=None):
+        """Upload stage 0 and the monitor image (they stay on the board across resets), then reset into it."""
+        import sys
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import ecoff
+        self.connect()
+        stage0 = stage0 or os.path.join(BUILD, "stage0.bin")
+        monitor = monitor or os.path.join(BUILD, "mon.out")
+        entry, secs = ecoff.parse(monitor)
+        load = min(v for n, v, sz, d in secs if d is not None and sz)
+        image = open(monitor[:-4] + ".bin", "rb").read()
+        image += b"\0" * (-len(image) % 4)
+        self.link.request(0x02, open(stage0, "rb").read())
+        payload = struct.pack("<IIII", len(image), load, entry, 0) + image
+        self._drop([p for p in self._staged if p >> 16 == PAYLOAD_PAGE0 >> 16])
+        for i in range(0, len(payload), PAGE):
+            self._put_page(PAYLOAD_PAGE0 + i // PAGE, payload[i:i + PAGE])
+        return self.reset()
+
+    def ensure_monitor(self):
+        self.connect()
+        if self.monitor is None:
+            if not any(p >> 16 == PAYLOAD_PAGE0 >> 16 for p in self._staged):
+                return self.load_monitor()
+            return self.reset()
+        return self.monitor
+
+    # ---------------------------------------------------------------------------------- monitor operations
+
+    def run_exe(self, path, settle=1.0):
+        """Reset into a fresh monitor (if a program ran before), stream the PS-X EXE, start it."""
+        data = open(path, "rb").read()
+        if data[:8] != b"PS-X EXE":
+            raise PsxError(f"{path}: not a PS-X EXE")
+        self.ensure_monitor()
+        if self.started:
+            self.reset()
+        self.read_tty()
+        self.stream(DATA_PAGE0, data)
+        try:
+            tag = self.send(MON_EXEC, struct.pack("<I", DATA_PAGE0))
+            _, _, body = self.take(lambda m: m[1] == tag and m[0] == MON_ACK, 10)
+            if struct.unpack("<I", body[:4])[0]:
+                raise PsxError(ACK_ERRORS.get(struct.unpack("<I", body[:4])[0], "exec refused"))
+            t, _, body = self.take(lambda m: m[0] == MON_EXEC or (m[1] == tag and m[0] == MON_ACK),
+                                   30 + len(data) / 200000, "the program to start")
+            if t == MON_ACK:
+                raise PsxError(ACK_ERRORS.get(struct.unpack("<I", body[:4])[0], "load failed"))
+            pc = struct.unpack("<I", body[:4])[0]
+        finally:
+            self.end_stream(DATA_PAGE0)
+        self.started = True
+        time.sleep(settle)
+        return pc
+
+    def peek(self, addr, length):
+        _, body = self.call(MON_PEEK, struct.pack("<II", addr, length), expect=MON_DATA,
+                            timeout=5 + length / 100000)
+        return body[:length]
+
+    def poke(self, addr, data):
+        for off in range(0, len(data), 1000):
+            chunk = data[off:off + 1000]
+            self.call(MON_POKE, struct.pack("<I", addr + off) + chunk)
+
+    def halt(self, timeout=3.0):
+        self.stops.clear()
+        typ, body = self.call(MON_HALT, expect=MON_STOP, timeout=timeout)
+        return self.last_stop
+
+    def cont(self):
+        self.stops.clear()
+        self.call(MON_CONT)
+
+    def regs(self):
+        self.call(MON_REGS, expect=MON_STOP)
+        return self.last_stop
+
+    def set_reg(self, name, value):
+        idx = REG_NAMES.index(name)
+        self.call(MON_SETREG, struct.pack("<II", idx, value & 0xFFFFFFFF))
+
+    def break_at(self, addr):
+        self.call(MON_BREAK, struct.pack("<I", addr))
+
+    def wait_stop(self, timeout):
+        if self.wait(lambda: self.stops, timeout):
+            with self._cv:
+                return self.stops.pop(0)
+        return None
+
+    def vram(self, x, y, w, h):
+        _, body = self.call(MON_VRAM, struct.pack("<II", (y << 16) | x, (h << 16) | w), expect=MON_DATA,
+                            timeout=10)
+        return body[:w * h * 2]
+
+    def screenshot_png(self, x=0, y=0, w=320, h=240):
+        return vram_to_png(self.vram(x, y, w, h), w, h)
+
+
+# ---------------------------------------------------------------------------------- logic analyzer
+
+SYS_HZ = 250_000_000
+PINS = None
+
+
+def _pins():
+    global PINS
+    if PINS is None:
+        import sys
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import gen
+        PINS = gen.GPIO_MAP
+    return PINS
+
+
+def capture(psx, trigger="now", samples=8192, divider=4, timeout=10, reset=False):
+    """Run the board's logic analyzer. Returns a list of raw bank-0 samples (one per divider/250 MHz).
+    reset=True pulses /RESET once the analyzer is armed, so a 'cs0' or 'reset' trigger catches the boot."""
+    trig = {"now": 0, "cs0": 1, "reset": 2}[trigger]
+    psx.connect()
+    if psx.board.get("emulator"):
+        raise PsxError("the emulator shim has no logic analyzer: this needs the board")
+    with psx._cv:
+        psx._capture.clear()
+    psx.link.request(0x10, struct.pack("<BII", trig, samples, divider))
+    if reset:
+        psx.link.request(0x06, struct.pack("<H", 50))
+    if not psx.wait(lambda: sum(len(v) for v in psx._capture.values()) >= samples * 4, timeout):
+        got = sum(len(v) for v in psx._capture.values()) // 4
+        raise PsxError(f"capture incomplete: {got}/{samples} samples (trigger never fired?)")
+    raw = b"".join(psx._capture[k] for k in sorted(psx._capture))
+    return list(struct.unpack(f"<{samples}I", raw[:samples * 4]))
+
+
+def decode(sample):
+    g = _pins()
+    bit = lambda name: (sample >> g[name]) & 1
+    addr = sum(bit(f"A{i}") << i for i in range(13))
+    data = sum(bit(f"D{i}") << i for i in range(8))
+    return addr, data, {n: bit(n) for n in ("/CS0", "/RD", "/WR0", "/RESET", "/IRQ10")}
+
+
+def write_vcd(samples, divider, path):
+    ns = 1e9 * divider / SYS_HZ
+    lines = ["$timescale 1ps $end", "$scope module psx $end"]
+    sigs = [("/CS0", "c", 1), ("/RD", "r", 1), ("/WR0", "w", 1), ("/RESET", "x", 1), ("/IRQ10", "i", 1),
+            ("A", "a", 13), ("D", "d", 8)]
+    for name, ident, width in sigs:
+        lines.append(f"$var wire {width} {ident} {name.replace('/', 'n')} $end")
+    lines += ["$upscope $end", "$enddefinitions $end"]
+    prev = {}
+    for t, s in enumerate(samples):
+        addr, data, b = decode(s)
+        vals = {"c": b["/CS0"], "r": b["/RD"], "w": b["/WR0"], "x": b["/RESET"], "i": b["/IRQ10"], "a": addr, "d": data}
+        changes = []
+        for name, ident, width in sigs:
+            v = vals[ident]
+            if prev.get(ident) != v:
+                changes.append(f"{v}{ident}" if width == 1 else f"b{v:b} {ident}")
+                prev[ident] = v
+        if changes:
+            lines.append(f"#{int(t * ns * 1000)}")
+            lines += changes
+    open(path, "w").write("\n".join(lines) + "\n")
+
+
+def summarize(samples, divider, boot=None):
+    """Bus cycles to the window (/CS0 low) with their strobe widths, from a capture. With `boot` (the boot
+    image bytes), every read below 0x800 is checked against what the board should have served."""
+    ns = 1e9 * divider / SYS_HZ
+    cycles, start, kind, first = [], None, None, None
+    for t, s in enumerate(samples):
+        addr, data, b = decode(s)
+        active = not b["/CS0"] and (not b["/RD"] or not b["/WR0"])
+        if active and start is None:
+            start, kind, first = t, "R" if not b["/RD"] else "W", (addr, data)
+        elif not active and start is not None:
+            a, d = decode(samples[t - 1])[:2]
+            cycles.append((start * ns, kind, a, d, (t - start) * ns))
+            start = None
+    out = [f"{len(samples)} samples at {ns:.0f} ns ({len(samples) * ns / 1000:.1f} us); {len(cycles)} window bus cycles"]
+    for k in ("R", "W"):
+        w = [c[4] for c in cycles if c[1] == k]
+        if w:
+            out.append(f"  {'reads ' if k == 'R' else 'writes'}: {len(w)}, strobe {min(w):.0f}-{max(w):.0f} ns")
+    if boot is not None:
+        checked = [c for c in cycles if c[1] == "R" and c[2] < 0x800]
+        bad = [c for c in checked if c[3] != (boot[c[2]] if c[2] < len(boot) else 0)]
+        out.append(f"  boot image check: {len(checked) - len(bad)}/{len(checked)} reads served correctly"
+                   + "".join(f"\n    BAD {c[2]:04x}: read {c[3]:02x}, expected "
+                             f"{boot[c[2]] if c[2] < len(boot) else 0:02x}" for c in bad[:12]))
+    for c in cycles[:24]:
+        out.append(f"  {c[0] / 1000:9.3f} us  {c[1]} {c[2]:04x} = {c[3]:02x}  ({c[4]:.0f} ns)")
+    return "\n".join(out)
+
+
+def vram_to_png(pix, w, h):
+    """15-bit PSX pixels (R bits 0-4, G 5-9, B 10-14) -> PNG bytes."""
+    rows = bytearray()
+    for yy in range(h):
+        rows.append(0)
+        for xx in range(w):
+            p = pix[2 * (yy * w + xx)] | pix[2 * (yy * w + xx) + 1] << 8
+            r, g, b = p & 31, (p >> 5) & 31, (p >> 10) & 31
+            rows += bytes(((r << 3) | (r >> 2), (g << 3) | (g >> 2), (b << 3) | (b >> 2)))
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b""))

@@ -1,0 +1,10 @@
+Third-party credits
+
+Boot logo: "Cirno fumo doll (low poly)" by Embur, licensed CC BY-NC 4.0
+(https://creativecommons.org/licenses/by-nc/4.0/). Converted to a PlayStation
+TMD (triangulated, simplified, flat-coloured). Not covered by the MIT license
+above; non-commercial use only.
+
+Cirno is a character from the Touhou Project by ZUN (Team Shanghai Alice).
+This is an unofficial fan work, not affiliated with or endorsed by
+Team Shanghai Alice.
