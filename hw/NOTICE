@@ -1,0 +1,15 @@
+PSX-PIO board, rev A
+Copyright (c) 2026 gage-marshall
+
+The design files in this directory (schematic, PCB layout, symbol and footprint libraries) are licensed
+under the CERN Open Hardware Licence Version 2 - Permissive (CERN-OHL-P-2.0). See LICENSE here.
+SPDX-License-Identifier: CERN-OHL-P-2.0
+
+Source location: to be added with the public repository.
+
+Not included: TE Connectivity's 3D model of J1 (TE_1-1734331-7.step). The footprint points at
+lib/3d/TE_1-1734331-7.step; download the STEP model from TE's product page for part 1-1734331-7
+and place it there for KiCad's 3D view. See docs/bom.md.
+
+This licence covers the design files only. Everything outside hw/ is under the MIT license in the
+repository root, except where that file says otherwise.

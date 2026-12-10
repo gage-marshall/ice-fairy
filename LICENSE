@@ -21,6 +21,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 Not covered by this license:
 
+- hw/: the board design files are under the CERN Open Hardware Licence Version 2 - Permissive
+  (CERN-OHL-P-2.0). See hw/LICENSE and hw/NOTICE.
 - assets/logo/cirno.tmd: converted from "Cirno fumo, low poly" by Embur, CC BY-NC, a fan work of the
   Touhou Project. Non-commercial use only. See assets/credits/cirno.txt.
 - Bad Apple!! video and audio: not in this repository; the build reads them from local sources.

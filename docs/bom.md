@@ -22,7 +22,9 @@ Machine-readable BOM: `build/bom.csv` (generated from the schematic).
   drawing C-1734331 rev B2. **Pads are numbered by PSX pin, not TE position** (mating mirrors left/right).
   PSX pin 1 is top-right on the board's console side, and matches the console photo.
 - The PSX connector is not keyed. The board is marked "TOP ^" on both sides.
-- 3D model: TE's STEP (`hw/lib/3d/`), placed with a +10 mm Z offset (its origin is the mating face).
+- 3D model: TE's STEP, placed with a +10 mm Z offset (its origin is the mating face). It's TE's file, so it isn't in
+  the repository: download the STEP for 1-1734331-7 from TE's product page and save it as
+  `hw/lib/3d/TE_1-1734331-7.step`. KiCad renders the board without it.
 
 ### A1: Waveshare RP2350-Plus
 

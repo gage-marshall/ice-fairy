@@ -14,3 +14,6 @@ hw/*.kicad_prl
 hw/*-backups/
 hw/fp-info-cache
 *.mcd
+
+# third-party models we may not redistribute (see hw/NOTICE)
+hw/lib/3d/
