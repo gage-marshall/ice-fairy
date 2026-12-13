@@ -23,9 +23,13 @@ RING = 1024
 MON_HELLO, MON_ACK, MON_DATA, MON_STOP, MON_EXEC = 0x0400, 0x0401, 0x0402, 0x0403, 0x0404
 MON_PING, MON_PEEK, MON_POKE, MON_POKE_PAGES = 0x0410, 0x0411, 0x0412, 0x0413
 MON_HALT, MON_CONT, MON_REGS, MON_SETREG, MON_VRAM, MON_BREAK = 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A
+MON_DISCBOOT = 0x041B
 STOP_REASONS = {1: "halted", 2: "break instruction", 3: "crash", 4: "hardware breakpoint", 5: "registers"}
 ACK_ERRORS = {1: "a page never arrived", 2: "not a valid PS-X EXE", 3: "a program is running (reset first)",
-              4: "no program is stopped", 5: "unknown command"}
+              4: "no program is stopped", 5: "unknown command",
+              6: "disc boot: no disc, the drive never judged it, or a read failed",
+              7: "disc boot: no regional unlock made the drive read the disc",
+              8: "disc boot: the boot file is not in the disc's root directory"}
 EV_STAGE0 = {0x53540000: "stage 0 started", 0x53540001: "stage 0 done", 0x535400F0: "stage 0: no board",
              0x535400F1: "stage 0: payload page missing", 0x535400F2: "stage 0: bad payload header",
              0x4D4E0001: "monitor up"}
@@ -300,18 +304,29 @@ class Psx:
         data = open(path, "rb").read()
         if data[:8] != b"PS-X EXE":
             raise PsxError(f"{path}: not a PS-X EXE")
+        return self._start(MON_EXEC, data, settle)
+
+    def disc_boot(self, loader=None, settle=1.0):
+        """Reset into a fresh monitor (if a program ran before), then boot the disc in the drive past the
+        shell's licence check: the monitor runs the loader (build/psx/discboot.bin), which unlocks the drive,
+        reads SYSTEM.CNF and starts its EXE. Returns the EXE's pc."""
+        data = open(loader or os.path.join(ROOT, "build/psx/discboot.bin"), "rb").read()
+        return self._start(MON_DISCBOOT, data, settle, timeout=120)
+
+    def _start(self, typ, data, settle, timeout=None):
         self.ensure_monitor()
         if self.started:
             self.reset()
         self.read_tty()
         self.stream(DATA_PAGE0, data)
         try:
-            tag = self.send(MON_EXEC, struct.pack("<I", DATA_PAGE0))
+            args = (DATA_PAGE0,) if typ == MON_EXEC else (DATA_PAGE0, len(data))
+            tag = self.send(typ, struct.pack(f"<{len(args)}I", *args))
             _, _, body = self.take(lambda m: m[1] == tag and m[0] == MON_ACK, 10)
             if struct.unpack("<I", body[:4])[0]:
                 raise PsxError(ACK_ERRORS.get(struct.unpack("<I", body[:4])[0], "exec refused"))
             t, _, body = self.take(lambda m: m[0] == MON_EXEC or (m[1] == tag and m[0] == MON_ACK),
-                                   30 + len(data) / 200000, "the program to start")
+                                   timeout or 30 + len(data) / 200000, "the program to start")
             if t == MON_ACK:
                 raise PsxError(ACK_ERRORS.get(struct.unpack("<I", body[:4])[0], "load failed"))
             pc = struct.unpack("<I", body[:4])[0]

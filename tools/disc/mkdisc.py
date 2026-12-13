@@ -218,7 +218,10 @@ def main():
     else:
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         mit = os.path.join(root, "LICENSE")
-        lic = DEFAULT_LICENSE.encode() + (open(mit, "rb").read() if os.path.exists(mit) else MIT.encode())
+        # only the MIT text: the LICENSE's "Not covered" section after the --- points at repo paths
+        # (hw/, assets/credits/), and the credits that matter on the disc follow in full anyway
+        text = open(mit, "rb").read().split(b"\n---\n")[0].rstrip() + b"\n" if os.path.exists(mit) else MIT.encode()
+        lic = DEFAULT_LICENSE.encode() + text
     credits = list(args.credits)
     if args.tmd == DEFAULT_LOGO and DEFAULT_LOGO_CREDITS not in credits:
         credits.insert(0, DEFAULT_LOGO_CREDITS)   # CC BY-NC: the attribution travels with it (and

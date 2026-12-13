@@ -12,17 +12,24 @@ LOG = os.path.join(ROOT, "build", "emulator.log")
 _proc = None
 
 
-def start(bios=DEFAULT_BIOS, port=6698, timeout=20, visible=False):
-    """visible=True opens the normal Redux window (screen, debugger, VRAM viewer) instead of running headless."""
+def start(bios=DEFAULT_BIOS, port=6698, timeout=20, visible=False, disc=None):
+    """visible=True opens the normal Redux window (screen, debugger, VRAM viewer) instead of running headless.
+    disc: a .cue/.bin/.iso to put in the drive (relative paths are from the repo root); none leaves it empty."""
     global _proc
     if _proc and _proc.poll() is None:
         return f"already running (pid {_proc.pid})"
     if not os.path.exists(REDUX):
         raise RuntimeError(f"{REDUX} not built: run emu/build-shim.sh")
+    iso = []
+    if disc:
+        disc = os.path.abspath(os.path.join(ROOT, disc))   # Redux runs from its own directory
+        if not os.path.exists(disc):
+            raise RuntimeError(f"no disc image at {disc}")
+        iso = ["-iso", disc]
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     log = open(LOG, "w")
     ui = ["-stdout"] if visible else ["-cli", "-stdout"]
-    _proc = subprocess.Popen([REDUX] + ui + ["-bios", bios, "-pipe", "-pipe-port", str(port),
+    _proc = subprocess.Popen([REDUX] + ui + ["-bios", bios] + iso + ["-pipe", "-pipe-port", str(port),
                               "-interpreter", "-run"], stdout=log, stderr=subprocess.STDOUT,
                              cwd=os.path.dirname(REDUX))
     end = time.time() + timeout

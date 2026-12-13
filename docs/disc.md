@@ -10,7 +10,7 @@ emu/pcsx-redux/pcsx-redux -bios ~/scph5501/build/scph5501.bin -iso build/disc/ga
 ```
 
 ## mkdisc.py
-- **Sector 4:** the license text. The default first line is Sony's exact 64-byte string, then the MIT license (Copyright gage-marshall), then any `--credits` files. Everything must fit in 2,048 bytes; the Cirno build uses 1,646.
+- **Sector 4:** the license text. The default first line is Sony's exact 64-byte string, then the MIT license (Copyright gage-marshall; the root LICENSE up to its `---`, since the "Not covered" notes after it only point at repo paths), then any `--credits` files. Everything must fit in 2,048 bytes; the Cirno build with Bad Apple uses 1,883.
 - **Sectors 5–11:** the TMD logo. The default is `assets/logo/cirno.tmd`, the isometric Cirno; its credits (`assets/credits/cirno.txt`) are added to sector 4 automatically. `--tmd none` leaves the sectors empty.
 - **Filesystem:** ISO 9660 with everything in the root (40 entries at most), plus SYSTEM.CNF and the EXE.
 - **Sector format:** Mode 2 Form 1 with EDC/ECC. Verified with `tools/disc/edccheck.sh <bin>` against PCSX-Redux's independent iec-60908b code. Every sector regenerates byte for byte and passes its EDC check, and with 2 bytes corrupted per sector the ECC repairs all of them (174/174 on the Cirno disc).

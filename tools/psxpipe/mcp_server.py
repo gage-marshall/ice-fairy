@@ -73,12 +73,13 @@ def stop_text(stop):
 
 
 @tool
-def psx_emulator(action: str = "status", visible: bool = False) -> str:
+def psx_emulator(action: str = "status", visible: bool = False, disc: str = "") -> str:
     """Start, stop or check the PCSX-Redux emulator shim (stands in for the hardware). action: start | stop | status.
-    visible=True opens the Redux window so a person can watch."""
+    visible=True opens the Redux window so a person can watch. disc: an image to put in the drive on start
+    (e.g. 'build/disc/perfect.cue'), for psx_disc_boot; empty leaves the drive empty."""
     global _psx
     if action == "start":
-        msg = emulator.start(visible=visible)
+        msg = emulator.start(visible=visible, disc=disc or None)
         _psx = None
         return msg + "\nlog: build/emulator.log"
     if action == "stop":
@@ -144,6 +145,21 @@ def psx_run(exe: str, settle_seconds: float = 2.0) -> str:
     pc = p.run_exe(path, settle=0)
     stop = p.wait_stop(settle_seconds)
     out = [f"started at pc={pc:#010x}", "--- console ---", p.read_tty().rstrip()]
+    if stop:
+        out += ["--- stopped ---", stop.describe()]
+    else:
+        out.append("--- still running ---")
+    return "\n".join(out)
+
+
+@tool
+def psx_disc_boot(settle_seconds: float = 2.0) -> str:
+    """Boot the disc in the console's drive without the shell's licence check (no modchip): reset into a fresh monitor, unlock the CD controller ($50-$56), read SYSTEM.CNF and start its EXE. Needs build/psx/discboot.bin (psx_build). Returns the console output after settle_seconds, and the stop report if it crashed."""
+    p = psx()
+    p.stops.clear()
+    pc = p.disc_boot(settle=0)
+    stop = p.wait_stop(settle_seconds)
+    out = [f"disc EXE started at pc={pc:#010x}", "--- console ---", p.read_tty().rstrip()]
     if stop:
         out += ["--- stopped ---", stop.describe()]
     else:

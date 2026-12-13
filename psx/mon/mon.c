@@ -191,6 +191,16 @@ static void cmd_vram(unsigned long tag, unsigned long xy, unsigned long wh)
         tx_word(GPUREAD);
 }
 
+/* Start a loaded program: announce it, then hand over with interrupts on. */
+static void start_program(unsigned long pc, unsigned long sp, unsigned long gp)
+{
+    FlushCache();
+    tx_header(MON_EXEC, 0, 4);
+    tx_word(pc);
+    mon_enable_irqs();
+    mon_jump(pc, sp, gp);
+}
+
 /* PS-X EXE in a page stream: header (2 KB), then t_size bytes of text for t_addr. */
 static long cmd_exec(unsigned long first)
 {
@@ -208,12 +218,27 @@ static long cmd_exec(unsigned long first)
         return MON_E_PAGE;
     for (; bsize >= 4; bsize -= 4, baddr += 4)
         *(unsigned long *)baddr = 0;
-    FlushCache();
-    tx_header(MON_EXEC, 0, 4);
-    tx_word(pc);
-    mon_enable_irqs();
-    mon_jump(pc, saddr ? saddr + ssize : 0x801FFF00, gp);
+    start_program(pc, saddr ? saddr + ssize : 0x801FFF00, gp);
     return 0;                           /* not reached */
+}
+
+/*
+ * Boot the disc in the drive past the shell's licence check. The loader (discboot.c) does not fit in the
+ * kernel gap, so it arrives in a page stream with the request and runs from DISCBOOT_BASE.
+ */
+static long cmd_discboot(unsigned long first, unsigned long len)
+{
+    unsigned long pc, sp, gp;
+    long r;
+
+    if (len == 0 || len > 0x5000)
+        return MON_E_FORMAT;
+    if (!stream_copy(first, 0, (unsigned char *)DISCBOOT_BASE, len))
+        return MON_E_PAGE;
+    FlushCache();
+    if ((r = ((long (*)(unsigned long *, unsigned long *, unsigned long *))DISCBOOT_BASE)(&pc, &sp, &gp)) == 0)
+        start_program(pc, sp, gp);
+    return r;
 }
 
 static void service(void);
@@ -265,6 +290,7 @@ static void service(void)
             tx_ack(tag, stream_copy(b, 0, (unsigned char *)a, rx_u32(16)) ? 0 : MON_E_PAGE);
             break;
         case MON_EXEC:
+        case MON_DISCBOOT:
             if (cur_frame) {
                 tx_ack(tag, MON_E_BUSY);        /* a program owns the machine: reset first */
                 break;
@@ -273,7 +299,7 @@ static void service(void)
             PIPE_U32(PIPE_W_RX_TAIL) = rx_tail;
             tx_ack(tag, 0);
             in_service = 0;                     /* the program's interrupts may service from here on */
-            r = cmd_exec(a);                    /* only returns on error */
+            r = type == MON_EXEC ? cmd_exec(a) : cmd_discboot(a, b);    /* only return on error */
             in_service = 1;
             tx_ack(tag, r);
             continue;

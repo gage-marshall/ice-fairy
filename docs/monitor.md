@@ -40,10 +40,12 @@ Requests go in the RX ring; replies come on the TX stream with the request's tag
 | `0x0418` | SETREG | u32 frame index, u32 value | ACK |
 | `0x0419` | VRAM | u32 y<<16\|x, u32 h<<16\|w | DATA (15-bit pixels, rows) |
 | `0x041A` | BREAK | u32 addr (0 clears) | ACK |
+| `0x041B` | DISCBOOT | u32 first_page, u32 len (the loader, `discboot.bin`) | ACK(0) when accepted, then EXEC(pc, tag 0) as the disc's EXE starts, or ACK(error) |
 
 Unsolicited: `HELLO` (u32 version, base, end) at boot; `STOP` (u32 reason + frame) when a program stops; `EXEC`
 when a program starts. ACK status: 0 ok, 1 page missing, 2 bad EXE, 3 busy (a program owns the machine: reset first),
-4 nothing stopped, 5 unknown command.
+4 nothing stopped, 5 unknown command, 6 disc boot: no disc / never judged / read failed, 7 disc boot: no unlock
+worked, 8 disc boot: boot file not in the root directory.
 
 EXEC runs only from the idle monitor: the host resets first, so every run starts from a clean kernel. Large
 streams (EXEs bigger than the board's page store) work: the monitor keeps re-requesting a page until it is
@@ -68,3 +70,32 @@ MCP tools: `psx_emulator`, `psx_status`, `psx_build`, `psx_boot_monitor`, `psx_r
 - Hardware breakpoints are one-shot. No single-step yet.
 - VRAM reads use GPU port I/O: take screenshots while stopped, or accept tearing.
 - No GDB stub yet; no decompressor (EXEs travel uncompressed).
+
+## Disc boot
+
+DISCBOOT boots the disc in the drive the way the BIOS would after the shell, minus the shell's decision. The
+shell refuses a disc whose GetID says it failed the region (SCEx) check, and GetID always will for a burned
+disc. The CD controller itself will still read it after the unlock commands `$50`–`$56`: they set
+`unlock_flags` bit 7, which makes ReadN and ReadS skip the check (`psx-cd-decomp`, `docs/region.md`).
+
+The loader (`psx/mon/discboot.c`, about 4 KB) does not fit in the kernel gap, so it is a separate blob: the
+host streams `build/psx/discboot.bin` with the request, and the monitor copies it to `0x801F8000` and calls it
+with interrupts still off. It:
+
+1. sends Init, Setmode `$80`, then polls GetID until the drive has judged the disc. GetID is refused until
+   then, and so is ReadN.
+2. if the disc failed, walks `$50`–`$56` with `"of America"`, then `"(Europe)"`, then `"Inc."` as the fifth
+   fragment, until a ReadN of sector 16 works. Every unlock step replies INT5 whether it worked or not, so the
+   read is the only test. A licensed disc skips this.
+3. reads SYSTEM.CNF from the root (defaults `PSX.EXE;1`, TCB 4, EVENT 16, STACK `801FFF00` without one), and
+   calls `SetConf` (A(9Ch)) as `boot_system` does.
+4. loads the BOOT EXE: header check, text by DMA in whole sectors, bss zeroed. It then starts with sp = STACK,
+   as the BIOS does (it ignores the header's stack fields).
+
+Limits: root directory only; the EXE, text and bss, must end below `0x801F8000` (the loader, then its sector buffer at
+`0x801FD000`). The unlock lasts until Reset `$1C`, a decoder reset or power-off; Init does not clear it. It is
+traced in the SCPH-5501's CD firmware (`sc430930`); SCPH-7500 and later reworked the check and are unverified.
+
+Host: `PSX.disc_boot()` in `tools/psxpipe/host.py`; MCP tool `psx_disc_boot`. To try it without hardware, start the shim with a disc in the drive:
+`psx_emulator('start', disc='build/disc/perfect.cue')`. Redux's GetID calls every disc licensed, so this only
+exercises the licensed path.

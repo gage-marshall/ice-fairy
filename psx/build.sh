@@ -28,6 +28,13 @@ $CC -O2 -o $O/mon.o psx/mon/mon.c
 $LD -T 8000c160 -e mon_vector_debug -o $O/mon.out $O/mon_entry.o $O/mon.o
 python3 tools/ecoff.py bin $O/mon.out $O/mon.bin --base 0x8000C160 --limit 0x8000E000
 
+# disc boot loader: too big for the monitor's gap, so the host streams it with MON_DISCBOOT and the
+# monitor calls it at 0x801F8000. Its sector buffer is 0x801FD000..0x801FD7FF, hence the limit.
+$CC -o $O/discboot_entry.o psx/mon/discboot_entry.s
+$CC -O2 -o $O/discboot.o psx/mon/discboot.c
+$LD -T 801f8000 -e discboot_entry -o $O/discboot.out $O/discboot_entry.o $O/discboot.o
+python3 tools/ecoff.py bin $O/discboot.out $O/discboot.bin --base 0x801F8000 --limit 0x801FD000
+
 # hello: the end-to-end test program (PS-X EXE at 0x80010000)
 $CC -o $O/bios.o psx/lib/bios.s
 $CC -o $O/gte.o psx/menu/gte.s

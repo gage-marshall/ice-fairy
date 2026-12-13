@@ -23,6 +23,8 @@
 #define MON_SETREG      0x0418  /* u32 index, u32 value (frame index) -> ACK */
 #define MON_VRAM        0x0419  /* u32 y<<16|x, u32 h<<16|w -> DATA (15-bit pixels) */
 #define MON_BREAK       0x041A  /* u32 addr (0 = clear): one-shot execute breakpoint -> ACK */
+#define MON_DISCBOOT    0x041B  /* u32 first_page, u32 len: the loader (discboot.bin) -> ACK, then MON_EXEC(pc) */
+#define DISCBOOT_BASE   0x801F8000      /* where the loader is copied and called; its buffer follows */
 
 /* STOP reasons */
 #define MON_STOP_HALT    1
@@ -37,6 +39,9 @@
 #define MON_E_BUSY      3       /* a program is running: reset first */
 #define MON_E_IDLE      4       /* no program stopped */
 #define MON_E_UNKNOWN   5
+#define MON_E_DISC      6       /* disc boot: no disc, never judged, or a read failed */
+#define MON_E_LOCKED    7       /* disc boot: no regional unlock made ReadN work */
+#define MON_E_NOFILE    8       /* disc boot: the boot file is not in the root directory */
 
 /* frame layout (words): reason, r1..r31 at their register numbers, hi, lo, epc, cause, sr, badvaddr */
 #define F_REASON  0
