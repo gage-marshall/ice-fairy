@@ -265,10 +265,22 @@ static void service(void)
         return;
     in_service = 1;
     head = st(ST_RX_HEAD);
+    if (head - rx_tail > PIPE_RING_SIZE) {
+        /* More queued than the ring holds: the board restarted (rx_head back to 0) while we kept running.
+           Walking the gap would take ~2^32 empty messages, each an RX_TAIL write the board turns into a
+           USB event: a flood that can keep it off USB. Drop it all and start over at the board's head. */
+        rx_tail = head;
+        PIPE_U32(PIPE_W_RX_TAIL) = rx_tail;
+    }
     while (head - rx_tail >= 8) {
         type = rx_u32(0) & 0xFFFF;
         tag = rx_u32(0) >> 16;
         len = rx_u32(4);
+        if (len > PIPE_RING_SIZE - 8) {     /* can never fit: garbage, so resync rather than wait forever */
+            rx_tail = head;
+            PIPE_U32(PIPE_W_RX_TAIL) = rx_tail;
+            break;
+        }
         if (head - rx_tail < 8 + len)
             break;
         a = len >= 4 ? rx_u32(8) : 0;
