@@ -36,7 +36,13 @@ static uint32_t crc32_update(uint32_t c, const uint8_t *p, uint32_t n)
 
 uint32_t link_run_pending(void) { return run_len; }
 
-uint32_t link_out_free(void) { return OUT_SIZE - (out_head - out_tail) - 64; }
+/* Room left, keeping 64 bytes back. link_send() may use those 64, so this has to stop at 0: unsigned, it
+   wrapped to ~4 G, tx_limit() handed the PSX that much credit, and the next frame was dropped. */
+uint32_t link_out_free(void)
+{
+    uint32_t used = out_head - out_tail;
+    return used + 64 >= OUT_SIZE ? 0 : OUT_SIZE - used - 64;
+}
 
 static void out_put(const void *src, uint32_t n)
 {
@@ -122,7 +128,11 @@ void link_poll(void)
         if (in_len == IN_SIZE)
             in_len = 0;                 /* garbage that never synced */
     }
-    link_flush_run();
+    /* A partial run goes out only once the buffer has drained: under load it grows to a full 2048-byte
+       frame instead, which keeps the per-frame overhead inside what tx_limit() reserves for it (flushing
+       on every pass sent 112-byte frames, 12% overhead, and long replies lost their last frame). */
+    if (out_head == out_tail)
+        link_flush_run();
     uint32_t n = out_head - out_tail;
     if (n && tud_cdc_connected()) {
         uint32_t room = tud_cdc_write_available();

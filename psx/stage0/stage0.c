@@ -62,6 +62,10 @@ void stage0_main(void)
     unsigned long size, load, entry, left, n, page, off;
     volatile unsigned long *dst;
 
+    /* Slow EXP1 reads (read delay 3 -> 15, ~112 -> ~500 ns strobes) before anything else: at the BIOS's
+       timing the RP2040 board serves a wrong word about once in 11,000 reads, and this code runs from the
+       window (bring-up log, 2026-12-24). The monitor keeps the setting. */
+    *(volatile unsigned long *)0xBF801008 = 0x001324FF;
     PIPE_U32(PIPE_W_EVENT) = EV_STAGE0_START;
     if (st(ST_MAGIC) != PIPE_MAGIC) {
         PIPE_U32(PIPE_W_EVENT) = EV_STAGE0_NOPIPE;

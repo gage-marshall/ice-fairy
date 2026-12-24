@@ -36,8 +36,22 @@ static void put32(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >>
 
 /* ------------------------------------------------------------------------------------- R space */
 
-/* credit: the PSX may have as many bytes in flight as the host-bound buffer can still take */
-static uint32_t tx_limit(void) { return tx_count + link_out_free() - link_run_pending(); }
+/* credit: the PSX may have as many bytes in flight as the host-bound buffer can still take. The bytes go out
+   as frames of up to 2048 (14 bytes of header and CRC each), and events in between cut a run short and add
+   their own frames: leave room for those, or link_send drops the last frame of a long reply (seen on the
+   RP2040's 16 KB buffer with any reply of 16 KB or more). */
+#define TX_FRAME_OVERHEAD 14u
+#define TX_EVENT_SLACK    256u          /* several event frames (26 bytes) and the cut runs they cause */
+static uint32_t tx_limit(void)
+{
+    uint32_t free = link_out_free(), pending = link_run_pending(), room;
+
+    if (free <= TX_EVENT_SLACK)
+        return tx_count;
+    room = free - TX_EVENT_SLACK;
+    room -= (room / 2048u + 1u) * TX_FRAME_OVERHEAD;           /* headers for the frames this room becomes */
+    return room > pending ? tx_count + room - pending : tx_count;
+}
 
 static uint32_t status_field(int i)
 {
@@ -195,6 +209,9 @@ void win_poll(void)
     int state = bus_reset_line_low() ? 0 : 1;
     if (state != console_state) {
         uint8_t b = state;
+        if (state == 0)
+            tx_count = 0;               /* the PSX counts from 0 after every reset (mon.c's tx_count): keep
+                                           tx_limit in the same numbering, or its credit is never short */
         console_state = state;
         link_send(OP_CONSOLE_STATE, 0, 0, &b, 1);
     }
