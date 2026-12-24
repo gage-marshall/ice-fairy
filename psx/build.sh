@@ -25,7 +25,9 @@ python3 tools/ecoff.py bin $O/mon0.out $O/mon0.bin --base 0x8000C160 --limit 0x8
 # the monitor: kernel gap 0x8000C160..0x8000DFFF, bss (frame + 1 KB stack) included
 $CC -o $O/mon_entry.o psx/mon/entry.s
 $CC -O2 -o $O/mon.o psx/mon/mon.c
-$LD -T 8000c160 -e mon_vector_debug -o $O/mon.out $O/mon_entry.o $O/mon.o
+python3 tools/mkmonfont.py $O/gen/monfont.h psx/mon/mon.c   # the status screen's glyphs
+$CC -O2 -I$O/gen -o $O/mon_screen.o psx/mon/screen.c
+$LD -T 8000c160 -e mon_vector_debug -o $O/mon.out $O/mon_entry.o $O/mon.o $O/mon_screen.o
 python3 tools/ecoff.py bin $O/mon.out $O/mon.bin --base 0x8000C160 --limit 0x8000E000
 
 # disc boot loader: too big for the monitor's gap, so the host streams it with MON_DISCBOOT and the

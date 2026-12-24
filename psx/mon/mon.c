@@ -19,6 +19,8 @@ extern void cop0_set_dcic(unsigned long);
 extern void mon_vector_general(void);
 extern unsigned long mon_booted;
 extern char _fbss[], end[];
+extern void scr_init(void);              /* screen.c: the status lines on the TV */
+extern void scr_line(int row, char *s);
 
 #define I_STAT   (*(volatile unsigned long *)0xBF801070)
 #define I_MASK   (*(volatile unsigned long *)0xBF801074)
@@ -210,6 +212,7 @@ static long cmd_exec(unsigned long first)
         return MON_E_PAGE;
     if (h[0] != 0x582D5350 || h[1] != 0x45584520)       /* "PS-X EXE" */
         return MON_E_FORMAT;
+    scr_line(3, "LOADING PROGRAM");
     pc = h[4]; gp = h[5]; taddr = h[6]; tsize = h[7];
     baddr = h[10]; bsize = h[11]; saddr = h[12]; ssize = h[13];
     if (taddr < 0x80010000 || taddr + tsize > 0x80200000)
@@ -218,6 +221,7 @@ static long cmd_exec(unsigned long first)
         return MON_E_PAGE;
     for (; bsize >= 4; bsize -= 4, baddr += 4)
         *(unsigned long *)baddr = 0;
+    scr_line(3, "STARTING PROGRAM");
     start_program(pc, saddr ? saddr + ssize : 0x801FFF00, gp);
     return 0;                           /* not reached */
 }
@@ -233,6 +237,7 @@ static long cmd_discboot(unsigned long first, unsigned long len)
 
     if (len == 0 || len > 0x5000)
         return MON_E_FORMAT;
+    scr_line(3, "BOOTING THE DISC");
     if (!stream_copy(first, 0, (unsigned char *)DISCBOOT_BASE, len))
         return MON_E_PAGE;
     FlushCache();
@@ -313,6 +318,10 @@ static void service(void)
             in_service = 0;                     /* the program's interrupts may service from here on */
             r = type == MON_EXEC ? cmd_exec(a) : cmd_discboot(a, b);    /* only return on error */
             in_service = 1;
+            if (type == MON_EXEC)
+                scr_line(3, "PROGRAM FAILED TO LOAD");
+            else
+                scr_line(3, "DISC BOOT FAILED");
             tx_ack(tag, r);
             continue;
         case MON_HALT:
@@ -427,6 +436,9 @@ void mon_boot(void)
     tx_word((unsigned long)end);
     PIPE_U32(PIPE_W_EVENT) = EV_MON_UP;
     puts_tty("monitor: up\n");
+    scr_init();
+    scr_line(0, "PSX-PIO MONITOR");
+    scr_line(1, "READY - WAITING FOR HOST");
 
     for (;;)
         service();
