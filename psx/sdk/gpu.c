@@ -195,13 +195,13 @@ void gpu_frame_interval(int n)
     interval = n < 1 ? 1 : n;
 }
 
-/* wait for the VSync that shows the next frame: with an interval of n, the first one at least n - 1
-   frames' worth of scanlines after the last flip (so a frame that overran by a little still waits for a
-   fresh one, and the pace stays even) */
+/* wait for the VSync that shows the next frame: with an interval of n, the first one after n - 1 frames'
+   worth of scanlines since the last flip (so a frame that overran by a little still waits for a fresh
+   one, and the pace stays even) */
 static void vsync_paced(void)
 {
     if (interval > 1) {
-        while (((T1_CNT - t_flip) & 0xFFFF) < (u32)(interval - 1) * 263 - 20)
+        while (((T1_CNT - t_flip) & 0xFFFF) < (u32)(interval - 1) * 263 + 20)
             if (gpu_idle)
                 gpu_idle();
         I_STAT = ~1;                        /* a VBlank seen during the work does not count */

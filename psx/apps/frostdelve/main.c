@@ -2,15 +2,17 @@
  * Frostdelve: a voxel mining game under a polar night (tools/psxapp.py run frostdelve).
  *
  * The world (64 x 64 blocks, 32 deep) is generated from a seed: rolling snow fields, frozen ponds, caves,
- * coal, gold and frost crystals. Each 8x8-column chunk keeps a list of its exposed faces, sorted by
- * direction, rebuilt when a block in it changes. Every frame:
- *   - when the camera moves into another block (or a block changes), the faces within reach that face it
- *     are gathered, with their corners: points on the block grid, each listed once (a stamped cache).
- *     Which faces face the camera only changes at block boundaries, so this is not done every frame;
- *   - every frame the GTE projects all the gathered corners (RTPT, three at a time); faces behind the
- *     camera come back with zero depth and are dropped;
- *   - each face becomes a textured gouraud quad, shaded by its direction and faded by depth, sorted into
- *     an ordering table and drawn by DMA, pipelined with the next frame's work.
+ * coal, gold and frost crystals, meshed in units of 8 x 8 x 8 blocks: each keeps its exposed faces,
+ * sorted by direction, and re-meshes when a block in it changes.
+ *   - Each unit also keeps the faces that face the camera, with their corners.
+ *     Which faces those are depends only on the camera's block clamped to the unit's span, so moving
+ *     re-picks just the units it moved within: a job queue does those, nearest first, within a
+ *     scanline budget, while a stale unit keeps drawing its old pick.
+ *   - Every frame the units in range are culled against the view; the GTE projects the corners of the
+ *     rest (RTPT, three at a time). Corners are in world units, so all share one transform.
+ *   - Each face becomes a textured gouraud quad, shaded by its direction and faded by depth, sorted into
+ *     an ordering table and drawn by DMA, pipelined with the next frame's work. Faces crossing the
+ *     camera plane are cut into 4 x 4 pieces.
  *
  * Pad (digital is fine): up/down walk, left/right turn, L1/R1 strafe, L2/R2 look up/down, SQUARE jump,
  * X mine, O place, TRIANGLE next block, SELECT new world, START hide the HUD.
@@ -23,20 +25,23 @@
 #define WY      32
 #define BS      128                 /* a block, in GTE units (and world units) */
 #define SH      7                   /* log2(BS) */
-#define R       12                  /* view radius, blocks */
-#define LW      (2 * R + 2)         /* the corner cache: (2R+2) x (2R+2) x (WY+1) grid points */
-#define LH      (WY + 1)
-#define LN      (LW * LW * LH)
+#define R       16                  /* view radius, blocks */
 #define CHK     8                   /* chunk: 8 x 8 columns, full height */
 #define NCX     (WX / CHK)
 #define NCZ     (WZ / CHK)
 #define NCHUNK  (NCX * NCZ)
-#define CHUNK_CAP 4096              /* faces per chunk (a cave-riddled one can pass 2048) */
-#define MAXC    4797                /* corners gathered (a multiple of 3), plus the outline's 8 */
-#define MAXF    2400                /* faces gathered: 13 words each, in half the packet buffer */
+#define NU      (NCHUNK * 4)        /* units, what is meshed and culled: a chunk's slices of 8 x 8 x 8 */
+#define UNIT_CAP 1024               /* faces a unit can hold */
+#define MAXC    8190                /* corners cached for all units (unit-local, padded to threes) */
+#define MAXF    6000                /* faces cached for all units */
+#define MAXP    4800                /* corners projected in a frame */
+#define BUDGET  60                  /* at most, scanlines a frame for refreshing units (of 526 at 30 fps) */
+#define FRAME_LINES 500             /* what a 30 fps frame may use, of 526, leaving some slack */
+#define URAD    900                 /* a unit's bounding sphere: half its diagonal, 4 * BS * sqrt(3) */
 #define OT_N    1024
-#define NEAR    40
-#define FOG0    450
+#define NEAR    86                  /* RTPT's divide saturates below H / 2 (85): nearer corners are wrong */
+#define SNEAR   16                  /* split pieces are projected in C, exactly, down to this */
+#define FOG0    (6 * BS)
 #define FOG1    (R * BS - 64)
 #define TEX_X   768                 /* the tile strip: texture page 12, 4bpp */
 #define CLUT_X  768
@@ -71,23 +76,35 @@ static int placeable[] = { STONE, DIRT, ICE, BRICK, CRYSTAL, GOLD };
 
 /* directions: -x +x -y(top: y grows downward) +y(bottom) -z +z */
 static int ndx[6] = { -1, 1, 0, 0, 0, 0 }, ndy[6] = { 0, 0, -1, 1, 0, 0 }, ndz[6] = { 0, 0, 0, 0, -1, 1 };
-static int dir_shade[6] = { 98, 98, 128, 60, 84, 84 };
+static unsigned char dir_class[6] = { 0, 0, 1, 2, 3, 3 };    /* shade: sides x, top, bottom, sides z */
 /* each direction's four corners, (u,v) = (0,0) (1,0) (0,1) (1,1), as grid offsets x, y, z */
 static signed char corner_off[6][4][3] = {
     { {0,0,0}, {0,0,1}, {0,1,0}, {0,1,1} }, { {1,0,0}, {1,0,1}, {1,1,0}, {1,1,1} },
     { {0,0,0}, {1,0,0}, {0,0,1}, {1,0,1} }, { {0,1,0}, {1,1,0}, {0,1,1}, {1,1,1} },
     { {0,0,0}, {1,0,0}, {0,1,0}, {1,1,0} }, { {0,0,1}, {1,0,1}, {0,1,1}, {1,1,1} },
 };
-static int corner_delta[6][4];      /* the same offsets as steps in the corner cache */
 
 static unsigned char world[WY][WZ][WX];
-static unsigned short cface[NCHUNK][CHUNK_CAP];    /* x & 7 | (z & 7) << 3 | y << 6 | tile << 11 */
+
+/* each unit's exposed faces, by direction: x & 7 | (z & 7) << 3 | y << 6 | tile << 11 */
+static unsigned short uface[NU][UNIT_CAP], ustart[NU][7];
 static int max_faces;
-static unsigned short cstart[NCHUNK][7];
-static unsigned short stamp[LN], cslot[LN], cur_stamp;
-static u32 verts[(MAXC + 12) * 2], psxy[MAXC + 12], psz[MAXC + 12];
-static unsigned short fslot[MAXF][4];
+static unsigned char col_h[WZ][WX];                 /* each column's first solid block from the top */
+static unsigned char chunk_deep[NCHUNK];            /* the deepest of those in a chunk and a block round it */
+
+/* each unit's faces that face the camera, with their corners, picked for the camera's block clamped to
+   the unit's span (ukey): moving elsewhere cannot change which of them face it. Kept in one arena. */
+static short ukey[NU][3];
+static unsigned short ucs[NU], ucn[NU], ufs[NU], ufn[NU];
+static unsigned char uhas[NU];
+static int ctail, ftail;
+static u32 cverts[MAXC * 2];
+static unsigned short fslot[MAXF][4];               /* the unit's own corner numbers */
 static unsigned char ftile[MAXF], fshade[MAXF];
+static unsigned short lstamp[9 * 9 * 9], lslot[9 * 9 * 9], lcur;
+
+static u32 psxy[MAXP + 16], psz[MAXP + 16];
+static int cam_m[9], cam_tr[3];          /* the GTE's rotation and translation */
 static u32 ots[2][OT_N];
 static unsigned short fog[512];     /* by sz >> 3: 0..256 (256 does not fit a char) */
 
@@ -96,9 +113,9 @@ unsigned short host_pad;            /* buttons the host holds down (a test hook:
 static unsigned short host_prev;
 static int camx, camy, camz, yaw, pitch;        /* the eye, world units; angles in 1024ths of a turn */
 static int px, py, pz, vy, on_ground;           /* the player's feet */
-static int ncorner, nface, ox, oz, nscan, nfacing, gathered;
 static int view_fx, view_fy, view_fz, view_sy, view_cy;     /* this frame's view direction, 4096 long */
-static int built_x = -999, built_y, built_z, dirty = 1;
+static int n_inrange, n_drawn_units, n_stale, n_picked, n_projected, n_buried;
+
 
 /* ------------------------------------------------------------------------------------- the world */
 
@@ -214,49 +231,97 @@ static int solid(int x, int y, int z)            /* for walking: the world's edg
     return world[y][z][x] != AIR;
 }
 
-static void mesh_chunk(int c)
+static void mesh_unit(int u)
 {
-    int x0 = (c % NCX) * CHK, z0 = (c / NCX) * CHK, d, x, y, z, b, n = 0;
-    unsigned short *out = cface[c];
+    int c = u >> 2, y0 = (u & 3) * 8, x0 = (c % NCX) * CHK, z0 = (c / NCX) * CHK, d, x, y, z, b, n = 0;
+    unsigned short *out = uface[u];
 
     for (d = 0; d < 6; d++) {
-        cstart[c][d] = n;
-        for (y = 0; y < WY; y++)
+        ustart[u][d] = n < UNIT_CAP ? n : UNIT_CAP;
+        for (y = y0; y < y0 + 8; y++)
             for (z = z0; z < z0 + CHK; z++)
                 for (x = x0; x < x0 + CHK; x++) {
                     b = world[y][z][x];
                     if (b == AIR || block_at(x + ndx[d], y + ndy[d], z + ndz[d]) != AIR)
                         continue;
-                    if (n < CHUNK_CAP)
+                    if (n < UNIT_CAP)
                         out[n] = (x & 7) | (z & 7) << 3 | y << 6 |
                                  block_tile[b][d == 2 ? 0 : d == 3 ? 2 : 1] << 11;
                     n++;
                 }
     }
-    cstart[c][6] = n < CHUNK_CAP ? n : CHUNK_CAP;
+    ustart[u][6] = n < UNIT_CAP ? n : UNIT_CAP;
     if (n > max_faces)
         max_faces = n;
 }
 
+static void column(int x, int z)
+{
+    int y;
+
+    for (y = 0; y < WY && world[y][z][x] == AIR; y++)
+        ;
+    col_h[z][x] = y;
+}
+
+static void chunk_depth(int c)
+{
+    int x0 = (c % NCX) * CHK, z0 = (c / NCX) * CHK, x, z, d = 0;
+
+    for (z = z0 - 1; z <= z0 + CHK; z++)
+        for (x = x0 - 1; x <= x0 + CHK; x++)
+            if (x >= 0 && z >= 0 && x < WX && z < WZ && col_h[z][x] > d)
+                d = col_h[z][x];
+    chunk_deep[c] = d;
+}
+
 static void mesh_all(void)
 {
-    int c;
+    int u, x, z;
 
-    for (c = 0; c < NCHUNK; c++)
-        mesh_chunk(c);
+    for (z = 0; z < WZ; z++)
+        for (x = 0; x < WX; x++)
+            column(x, z);
+    for (u = 0; u < NCHUNK; u++)
+        chunk_depth(u);
+
+    for (u = 0; u < NU; u++) {
+        mesh_unit(u);
+        uhas[u] = 0;
+    }
+    ctail = ftail = 0;
+}
+
+static int pick(int u);
+
+static void remesh(int x, int y, int z)
+{
+    int u;
+
+    if (x < 0 || z < 0 || y < 0 || x >= WX || z >= WZ || y >= WY)
+        return;
+    u = ((z / CHK) * NCX + x / CHK) * 4 + y / 8;
+    mesh_unit(u);
+    pick(u);
 }
 
 static void set_block(int x, int y, int z, int b)
 {
-    int cx = x / CHK, cz = z / CHK;
+    int cx, cz;
 
     world[y][z][x] = b;
-    dirty = 1;
-    mesh_chunk(cz * NCX + cx);
-    if (x % CHK == 0 && cx > 0) mesh_chunk(cz * NCX + cx - 1);
-    if (x % CHK == CHK - 1 && cx < NCX - 1) mesh_chunk(cz * NCX + cx + 1);
-    if (z % CHK == 0 && cz > 0) mesh_chunk((cz - 1) * NCX + cx);
-    if (z % CHK == CHK - 1 && cz < NCZ - 1) mesh_chunk((cz + 1) * NCX + cx);
+    column(x, z);
+    for (cz = (z - 1) / CHK; cz <= (z + 1) / CHK; cz++)
+        for (cx = (x - 1) / CHK; cx <= (x + 1) / CHK; cx++)
+            if (cx >= 0 && cz >= 0 && cx < NCX && cz < NCZ && x + 1 >= 0 && z + 1 >= 0)
+                chunk_depth(cz * NCX + cx);
+    remesh(x, y, z);
+    if (x % CHK == 0) remesh(x - 1, y, z);
+    if (x % CHK == CHK - 1) remesh(x + 1, y, z);
+    if (z % CHK == 0) remesh(x, y, z - 1);
+    if (z % CHK == CHK - 1) remesh(x, y, z + 1);
+    if (y % 8 == 0) remesh(x, y - 1, z);
+    if (y % 8 == 7) remesh(x, y + 1, z);
 }
 
 static void spawn(void)
@@ -363,90 +428,196 @@ static int aim(int *hx, int *hy, int *hz, int *ex, int *ey, int *ez)
 
 /* ----------------------------------------------------------------------------------------- drawing */
 
-static int corner(int idx, int lx, int ly, int lz)      /* a grid point's slot in this frame's batch */
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static int chunk_in_range(int c)                /* any column of it within R blocks of the camera */
 {
-    if (stamp[idx] != cur_stamp) {
-        if (ncorner >= MAXC)
-            return -1;
-        stamp[idx] = cur_stamp;
-        cslot[idx] = ncorner;
-        verts[ncorner * 2] = VXY(lx * BS, ly * BS);
-        verts[ncorner * 2 + 1] = lz * BS;
-        ncorner++;
-    }
-    return cslot[idx];
+    int x0 = (c % NCX) * CHK, z0 = (c / NCX) * CHK, bx = camx >> SH, bz = camz >> SH, dx, dz;
+
+    dx = bx < x0 ? x0 - bx : bx > x0 + CHK - 1 ? bx - (x0 + CHK - 1) : 0;
+    dz = bz < z0 ? z0 - bz : bz > z0 + CHK - 1 ? bz - (z0 + CHK - 1) : 0;
+    return dx * dx + dz * dz <= (R + 1) * (R + 1);
 }
 
-/* gather the visible faces of the chunks around the camera, with their corners */
-static void gather(void)
+static void new_stamp(void)
 {
-    int cbx = camx >> SH, cbz = camz >> SH, c, cx, cz, d, i, k, sl, x, y, z, base, x0, z0;
-    unsigned short f, *list;
+    int i;
 
-    if (++cur_stamp == 0) {
-        for (i = 0; i < LN; i++)
-            stamp[i] = 0;
-        cur_stamp = 1;
+    if (++lcur == 0) {
+        for (i = 0; i < 9 * 9 * 9; i++)
+            lstamp[i] = 0;
+        lcur = 1;
     }
-    ncorner = nface = nscan = nfacing = 0;
-    ox = cbx - R;
-    oz = cbz - R;
-    for (cz = (cbz - R) / CHK - 1; cz <= (cbz + R) / CHK; cz++) {
-        if (cz < 0 || cz >= NCZ)
-            continue;
-        for (cx = (cbx - R) / CHK - 1; cx <= (cbx + R) / CHK; cx++) {
-            if (cx < 0 || cx >= NCX)
+}
+
+/* move every cached unit down to the start of the arena, dropping the space of old picks */
+static void compact(void)
+{
+    static short order[NU];
+    int n = 0, i, j, u, c = 0, f = 0, k;
+
+    for (u = 0; u < NU; u++)
+        if (uhas[u]) {
+            for (i = n; i > 0 && ucs[order[i - 1]] > ucs[u]; i--)
+                order[i] = order[i - 1];
+            order[i] = u;
+            n++;
+        }
+    for (i = 0; i < n; i++) {
+        u = order[i];
+        for (j = 0; j < ucn[u] * 2; j++)
+            cverts[c * 2 + j] = cverts[ucs[u] * 2 + j];
+        for (j = 0; j < ufn[u]; j++) {
+            for (k = 0; k < 4; k++)
+                fslot[f + j][k] = fslot[ufs[u] + j][k];
+            ftile[f + j] = ftile[ufs[u] + j];
+            fshade[f + j] = fshade[ufs[u] + j];
+        }
+        ucs[u] = c; ufs[u] = f;
+        c += ucn[u]; f += ufn[u];
+    }
+    ctail = c;
+    ftail = f;
+}
+
+/* pick a unit's faces that face the camera, with their corners; 0 if the arena had no room */
+static int pick(int u)
+{
+    int c = u >> 2, x0 = (c % NCX) * CHK, z0 = (c / NCX) * CHK, y0 = (u & 3) * 8;
+    int kx = clampi(camx >> SH, x0 - 1, x0 + CHK), ky = clampi(camy >> SH, y0 - 1, y0 + 8);
+    int kz = clampi(camz >> SH, z0 - 1, z0 + CHK);
+    int d, i, k, x, y, z, li, nf, nc, cs, fs, tries;
+    unsigned short f, *list = uface[u];
+
+    ukey[u][0] = kx; ukey[u][1] = ky; ukey[u][2] = kz;
+    uhas[u] = 0;                                    /* its old pick is garbage now */
+    for (tries = 0; tries < 2; tries++) {
+        new_stamp();
+        cs = ctail; fs = ftail; nc = nf = 0;
+        for (d = 0; d < 6; d++) {
+            /* a whole direction facing away: -x faces need the camera left of one of their planes... */
+            if ((d == 0 && kx >= x0 + CHK - 1) || (d == 1 && kx <= x0) || (d == 2 && ky >= y0 + 7) ||
+                (d == 3 && ky <= y0) || (d == 4 && kz >= z0 + CHK - 1) || (d == 5 && kz <= z0))
                 continue;
-            c = cz * NCX + cx;
-            list = cface[c];
-            x0 = cx * CHK;
-            z0 = cz * CHK;
-            for (d = 0; d < 6; d++) {
-                /* a whole direction facing away: -x faces need the camera left of their plane... */
-                if (d == 0 && camx >= (x0 + CHK - 1) * BS) continue;
-                if (d == 1 && camx <= (x0 + 1) * BS) continue;
-                if (d == 4 && camz >= (z0 + CHK - 1) * BS) continue;
-                if (d == 5 && camz <= (z0 + 1) * BS) continue;
-                nscan += cstart[c][d + 1] - cstart[c][d];
-                for (i = cstart[c][d]; i < cstart[c][d + 1]; i++) {
-                    f = list[i];
-                    x = x0 + (f & 7); z = z0 + ((f >> 3) & 7); y = (f >> 6) & 31;
-                    if (x < ox || x > ox + 2 * R || z < oz || z > oz + 2 * R)
-                        continue;
-                    switch (d) {                        /* facing the camera? */
-                    case 0: if (camx >= x * BS) continue; break;
-                    case 1: if (camx <= (x + 1) * BS) continue; break;
-                    case 2: if (camy >= y * BS) continue; break;
-                    case 3: if (camy <= (y + 1) * BS) continue; break;
-                    case 4: if (camz >= z * BS) continue; break;
-                    default: if (camz <= (z + 1) * BS) continue; break;
-                    }
-                    nfacing++;
-                    if (nface >= MAXF)
-                        return;
-                    base = (y * LW + (z - oz)) * LW + (x - ox);
-                    for (k = 0; k < 4; k++) {
-                        sl = corner(base + corner_delta[d][k], x - ox + corner_off[d][k][0],
-                                    y + corner_off[d][k][1], z - oz + corner_off[d][k][2]);
-                        if (sl < 0)
-                            return;
-                        fslot[nface][k] = sl;
-                    }
-                    ftile[nface] = (f >> 11) & 15;
-                    fshade[nface] = dir_shade[d];
-                    nface++;
+            for (i = ustart[u][d]; i < ustart[u][d + 1]; i++) {
+                f = list[i];
+                x = f & 7; z = (f >> 3) & 7; y = ((f >> 6) & 31) - y0;
+                switch (d) {                        /* facing the camera? */
+                case 0: if (kx >= x0 + x) continue; break;
+                case 1: if (kx <= x0 + x) continue; break;
+                case 2: if (ky >= y0 + y) continue; break;
+                case 3: if (ky <= y0 + y) continue; break;
+                case 4: if (kz >= z0 + z) continue; break;
+                default: if (kz <= z0 + z) continue; break;
                 }
+                if (fs + nf >= MAXF)
+                    goto full;
+                for (k = 0; k < 4; k++) {
+                    int lx = x + corner_off[d][k][0], ly = y + corner_off[d][k][1], lz = z + corner_off[d][k][2];
+                    li = (ly * 9 + lz) * 9 + lx;
+                    if (lstamp[li] != lcur) {
+                        if (cs + nc >= MAXC - 12)       /* the outline keeps the last 9 */
+                            goto full;
+                        lstamp[li] = lcur;
+                        lslot[li] = nc;
+                        cverts[(cs + nc) * 2] = VXY((x0 + lx) * BS, (y0 + ly) * BS);   /* world: one */
+                        cverts[(cs + nc) * 2 + 1] = (z0 + lz) * BS;     /* transform for all, no cracks */
+                        nc++;
+                    }
+                    fslot[fs + nf][k] = lslot[li];
+                }
+                ftile[fs + nf] = (f >> 11) & 15;
+                fshade[fs + nf] = dir_class[d];
+                nf++;
             }
         }
+        while (nc % 3) {                            /* RTPT takes three */
+            cverts[(cs + nc) * 2] = 0;
+            cverts[(cs + nc) * 2 + 1] = 0;
+            nc++;
+        }
+        ucs[u] = cs; ucn[u] = nc; ufs[u] = fs; ufn[u] = nf;
+        ctail += nc; ftail += nf;
+        uhas[u] = 1;
+        n_picked++;
+        return 1;
+    full:
+        compact();
+    }
+    return 0;                                       /* even a compacted arena has no room: not drawn */
+}
+
+static int stale(int u)
+{
+    int c = u >> 2, x0 = (c % NCX) * CHK, z0 = (c / NCX) * CHK, y0 = (u & 3) * 8;
+
+    return !uhas[u] || ukey[u][0] != clampi(camx >> SH, x0 - 1, x0 + CHK) ||
+           ukey[u][1] != clampi(camy >> SH, y0 - 1, y0 + 8) || ukey[u][2] != clampi(camz >> SH, z0 - 1, z0 + CHK);
+}
+
+/* the job queue: re-pick stale units in range, nearest (and in front) first, within a scanline budget;
+   a stale unit keeps drawing its old pick meanwhile. budget < 0: all of them. */
+static void refresh(int budget)
+{
+    static short cand[NU];
+    static int dist[NU];
+    int c, s, u, n = 0, i, best, wx, wz, dd;
+    u32 t0 = HBLANKS();
+
+    n_inrange = 0;
+    for (c = 0; c < NCHUNK; c++) {
+        if (!chunk_in_range(c)) {
+            for (s = 0; s < 4; s++)
+                uhas[c * 4 + s] = 0;                /* out of range: its space is garbage */
+            continue;
+        }
+        for (s = 0; s < 4; s++) {
+            u = c * 4 + s;
+            if (ustart[u][6] == 0)
+                continue;
+            n_inrange++;
+            if (!stale(u))
+                continue;
+            wx = ((c % NCX) * CHK + 4) * BS - camx;
+            wz = ((c / NCX) * CHK + 4) * BS - camz;
+            dd = (wx < 0 ? -wx : wx) + (wz < 0 ? -wz : wz) + ((s * 8 + 4) * BS - camy < 0 ? camy - (s * 8 + 4) * BS
+                                                                                         : (s * 8 + 4) * BS - camy);
+            if ((wx * view_fx + wz * view_fz) >> 12 < -URAD)
+                dd += 16 * BS;                      /* behind: later */
+            if (!uhas[u])
+                dd -= 4 * BS;                       /* nothing to show yet: sooner */
+            cand[n] = u;
+            dist[n] = dd;
+            n++;
+        }
+    }
+    n_stale = n;
+    while (n > 0 && (budget < 0 || ((HBLANKS() - t0) & 0xFFFF) < (u32)budget)) {
+        for (best = 0, i = 1; i < n; i++)
+            if (dist[i] < dist[best])
+                best = i;
+        pick(cand[best]);
+        cand[best] = cand[n - 1];
+        dist[best] = dist[n - 1];
+        n--;
     }
 }
 
-static u32 shade_rgb(int sh, u32 z)
-{
-    int c = sh * fog[z < 4096 ? z >> 3 : 511] >> 8;
+static u32 colt[4][512];             /* a face's colour by its shade class and depth >> 3 */
+static int class_shade[4] = { 98, 128, 60, 84 };    /* sides x, top, bottom, sides z */
 
-    return (u32)c << 16 | (u32)c << 8 | (u32)(c - (c >> 3));    /* a cold tint: a little less red */
+static void make_colours(void)
+{
+    int k, i, c;
+
+    for (k = 0; k < 4; k++)
+        for (i = 0; i < 512; i++) {
+            c = class_shade[k] * fog[i] >> 8;
+            colt[k][i] = (u32)c << 16 | (u32)c << 8 | (u32)(c - (c >> 3));   /* cold: a little less red */
+        }
 }
+
+#define shade_rgb(k, z)  (colt[k][(z) < 4096 ? (z) >> 3 : 511])
 
 #define OFF(p)  ((u32)(SX(p) + 1000) > 2000 || (u32)(SY(p) + 1000) > 2000)
 
@@ -454,7 +625,7 @@ static u32 shade_rgb(int sh, u32 z)
    the 25 points, drawing the pieces whose corners are all fine. Most of such a face is usually in view. */
 #define SUB     4
 #define SPLIT_R (6 * BS)
-static u32 sub_v[27 * 2], sub_xy[27], sub_z[27];
+static u32 sub_xy[25], sub_z[25];
 static int nsplit;
 
 static void quad(u32 *ot, int t, int sh, u32 a, u32 b, u32 c, u32 d, u32 za, u32 zb, u32 zc, u32 zd,
@@ -480,14 +651,39 @@ static void quad(u32 *ot, int t, int sh, u32 a, u32 b, u32 c, u32 d, u32 za, u32
     p[11] = v1 << 8 | (uv + u1);
 }
 
-static void split(u32 *ot, int f)
+/* a world point onto the screen with RTPT's own arithmetic (so edges shared with faces the GTE drew meet
+   exactly), but without its divide saturating near the eye; z 0 if too near */
+static int screen1(int v, int z, int div, int mid)
+{
+    if (v > 6 * z || v < -6 * z)
+        return v > 0 ? 1023 : -1023;                /* far off the side: OFF */
+    return clampi((mid * 65536 + v * div) >> 16, -1023, 1023);
+}
+
+static void project(int x, int y, int z, u32 *xy, u32 *sz)
+{
+    int *m = cam_m, X, Y, Z, div;
+
+    Z = (cam_tr[2] * 4096 + m[6] * x + m[7] * y + m[8] * z) >> 12;
+    if (Z < SNEAR) {
+        *sz = 0;
+        return;
+    }
+    X = (cam_tr[0] * 4096 + m[0] * x + m[1] * y + m[2] * z) >> 12;
+    Y = (cam_tr[1] * 4096 + m[3] * x + m[4] * y + m[5] * z) >> 12;
+    div = (170 * 0x20000 / Z + 1) >> 1;             /* RTPT: H * 65536 / SZ, rounded */
+    *xy = VXY(screen1(X, Z, div, SCREEN_W / 2), screen1(Y, Z, div, SCREEN_H / 2));
+    *sz = Z;
+}
+
+/* (tx, ty, tz): the corners' origin relative to the eye */
+static void split(u32 *ot, int f, u32 *v, int tx, int ty, int tz)
 {
     int s0 = fslot[f][0], s1 = fslot[f][1], s2 = fslot[f][2], i, j, k, n;
-    int x0 = SX(verts[s0 * 2]), y0 = SY(verts[s0 * 2]), z0 = verts[s0 * 2 + 1];
-    int ux = SX(verts[s1 * 2]) - x0, uy = SY(verts[s1 * 2]) - y0, uz = (int)verts[s1 * 2 + 1] - z0;
-    int vx = SX(verts[s2 * 2]) - x0, vy = SY(verts[s2 * 2]) - y0, vz = (int)verts[s2 * 2 + 1] - z0;
-    int cx = x0 + (ux + vx) / 2 - (camx - ox * BS), cy = y0 + (uy + vy) / 2 - camy;
-    int cz = z0 + (uz + vz) / 2 - (camz - oz * BS);
+    int x0 = SX(v[s0 * 2]), y0 = SY(v[s0 * 2]), z0 = v[s0 * 2 + 1];
+    int ux = SX(v[s1 * 2]) - x0, uy = SY(v[s1 * 2]) - y0, uz = (int)v[s1 * 2 + 1] - z0;
+    int vx = SX(v[s2 * 2]) - x0, vy = SY(v[s2 * 2]) - y0, vz = (int)v[s2 * 2 + 1] - z0;
+    int cx = x0 + (ux + vx) / 2 + tx, cy = y0 + (uy + vy) / 2 + ty, cz = z0 + (uz + vz) / 2 + tz;
 
     int dot, lat, rx, ry, rz;
 
@@ -502,16 +698,20 @@ static void split(u32 *ot, int f)
     n = 0;
     ux >>= 2; uy >>= 2; uz >>= 2; vx >>= 2; vy >>= 2; vz >>= 2;     /* SUB = 4: faces are BS apart, exact */
     for (j = 0, rx = x0, ry = y0, rz = z0; j <= SUB; j++, rx += vx, ry += vy, rz += vz)
-        for (i = 0; i <= SUB; i++, n++) {
-            sub_v[n * 2] = VXY(rx + ux * i, ry + uy * i);
-            sub_v[n * 2 + 1] = rz + uz * i;
-        }
-    sub_v[50] = sub_v[51] = sub_v[52] = sub_v[53] = 0;
-    gte_rtpt(sub_v, sub_xy, sub_z, 27);
+        for (i = 0; i <= SUB; i++, n++)
+            project(rx + ux * i, ry + uy * i, rz + uz * i, &sub_xy[n], &sub_z[n]);
+    if (sub_z[12]) {                                /* the rim, a pixel outward: it overlaps the whole faces */
+        int cx = SX(sub_xy[12]), cy = SY(sub_xy[12]), px, py;   /* next to it instead of leaving cracks */
+        for (n = 0; n < 25; n++)
+            if (sub_z[n] && (n < 5 || n >= 20 || n % 5 == 0 || n % 5 == 4)) {
+                px = SX(sub_xy[n]); py = SY(sub_xy[n]);
+                sub_xy[n] = VXY(px + (px > cx) - (px < cx), py + (py > cy) - (py < cy));
+            }
+    }
     for (j = 0; j < SUB; j++)
         for (i = 0; i < SUB; i++) {
             k = j * (SUB + 1) + i;
-            if (sub_z[k] < NEAR || sub_z[k + 1] < NEAR || sub_z[k + SUB + 1] < NEAR || sub_z[k + SUB + 2] < NEAR)
+            if (sub_z[k] < SNEAR || sub_z[k + 1] < SNEAR || sub_z[k + SUB + 1] < SNEAR || sub_z[k + SUB + 2] < SNEAR)
                 continue;
             if (OFF(sub_xy[k]) || OFF(sub_xy[k + 1]) || OFF(sub_xy[k + SUB + 1]) || OFF(sub_xy[k + SUB + 2]) ||
                 too_big(sub_xy[k], sub_xy[k + 1], sub_xy[k + SUB + 1], sub_xy[k + SUB + 2]))
@@ -536,29 +736,129 @@ static int too_big(u32 a, u32 b, u32 c, u32 d)
     return x1 - x0 > 1000 || y1 - y0 > 500;
 }
 
-static int emit(u32 *ot)
+/* a corner RTPT projected nearer than NEAR, where its divide saturates: again, exactly, in C (the same
+   for every face that shares it, so their edges meet); 0 if it is too near even for that */
+static int fix(u32 *xy, u32 *z, u32 *v)
 {
-    int i, drawn = 0;
-    u32 a, b, c, d, za, zb, zc, zd;
+    if (*z >= NEAR)
+        return 1;
+    if (*z == 0)
+        return 0;
+    project(SX(v[0]), SY(v[0]), (int)v[1], xy, z);
+    return *z != 0;
+}
 
-    for (i = 0; i < nface; i++) {
-        za = psz[fslot[i][0]]; zb = psz[fslot[i][1]]; zc = psz[fslot[i][2]]; zd = psz[fslot[i][3]];
-        a = psxy[fslot[i][0]]; b = psxy[fslot[i][1]]; c = psxy[fslot[i][2]]; d = psxy[fslot[i][3]];
-        /* a corner behind the camera, or clamped (the GTE clamps screen positions to -1024..1023) */
-        /* ...or bigger on screen than the GPU draws (1023 x 511: it silently drops larger ones) */
-        if (za < NEAR || zb < NEAR || zc < NEAR || zd < NEAR || OFF(a) || OFF(b) || OFF(c) || OFF(d) ||
-            too_big(a, b, c, d)) {
-            if (za >= NEAR || zb >= NEAR || zc >= NEAR || zd >= NEAR)
-                split(ot, i);                       /* part of it is in front of the camera */
-            continue;
+/* draw a unit's picked faces; their corners are projected at psxy[base] on */
+static int emit(u32 *ot, int u, int base, int tx, int ty, int tz)
+{
+    int i, drawn = 0, end = ufs[u] + ufn[u], zi, t;
+    u32 a, b, c, d, za, zb, zc, zd, *v = cverts + ucs[u] * 2, *p, *cl;
+    u32 *xy = psxy + base, *zz = psz + base;
+    unsigned short *sl;
+
+    for (i = ufs[u]; i < end; i++) {
+        sl = fslot[i];
+        za = zz[sl[0]]; zb = zz[sl[1]]; zc = zz[sl[2]]; zd = zz[sl[3]];
+        if (za > FOG1 && zb > FOG1 && zc > FOG1 && zd > FOG1)
+            continue;                               /* lost in the fog (and the night) */
+        a = xy[sl[0]]; b = xy[sl[1]]; c = xy[sl[2]]; d = xy[sl[3]];
+        if (za < NEAR || zb < NEAR || zc < NEAR || zd < NEAR) {
+            if (!za && !zb && !zc && !zd)
+                continue;                           /* all behind the eye */
+            if (!fix(&a, &za, v + sl[0] * 2) || !fix(&b, &zb, v + sl[1] * 2) ||
+                !fix(&c, &zc, v + sl[2] * 2) || !fix(&d, &zd, v + sl[3] * 2)) {
+                split(ot, i, v, tx, ty, tz);        /* crossing the eye's plane */
+                continue;
+            }
         }
-        if ((SX(a) < 0 && SX(b) < 0 && SX(c) < 0 && SX(d) < 0) ||
-            (SX(a) >= SCREEN_W && SX(b) >= SCREEN_W && SX(c) >= SCREEN_W && SX(d) >= SCREEN_W) ||
-            (SY(a) < 0 && SY(b) < 0 && SY(c) < 0 && SY(d) < 0) ||
-            (SY(a) >= SCREEN_H && SY(b) >= SCREEN_H && SY(c) >= SCREEN_H && SY(d) >= SCREEN_H))
-            continue;
-        quad(ot, ftile[i], fshade[i], a, b, c, d, za, zb, zc, zd, 0, 0, 15, 15);
-        drawn++;
+        {
+            /* off the screen? (clamped positions are still on the right side of it) */
+            if ((SX(a) < 0 && SX(b) < 0 && SX(c) < 0 && SX(d) < 0) ||
+                (SX(a) >= SCREEN_W && SX(b) >= SCREEN_W && SX(c) >= SCREEN_W && SX(d) >= SCREEN_W) ||
+                (SY(a) < 0 && SY(b) < 0 && SY(c) < 0 && SY(d) < 0) ||
+                (SY(a) >= SCREEN_H && SY(b) >= SCREEN_H && SY(c) >= SCREEN_H && SY(d) >= SCREEN_H))
+                continue;
+            /* clamped by the GTE (to -1024..1023), or (only near: within 4 blocks) bigger on screen than
+               the GPU draws (1023 x 511: it silently drops larger ones)? */
+            if (!(OFF(a) || OFF(b) || OFF(c) || OFF(d)) &&
+                ((za > 512 && zb > 512 && zc > 512 && zd > 512) || !too_big(a, b, c, d))) {
+                zi = (za + zb + zc + zd) >> 4;
+                if (zi >= OT_N)
+                    zi = OT_N - 1;
+                p = prim_ot(ot, zi, 12);
+                t = ftile[i];
+                cl = colt[fshade[i]];
+                p[0] = 0x3C000000 | cl[za >> 3];
+                p[1] = a;
+                p[2] = (u32)((CLUT_X / 16 + t) | CLUT_Y << 6) << 16 | t * 16;
+                p[3] = cl[zb >> 3];
+                p[4] = b;
+                p[5] = (u32)TPAGE << 16 | (t * 16 + 15);
+                p[6] = cl[zc >> 3];
+                p[7] = c;
+                p[8] = 15 << 8 | t * 16;
+                p[9] = cl[zd >> 3];
+                p[10] = d;
+                p[11] = 15 << 8 | (t * 16 + 15);
+                drawn++;
+                continue;
+            }
+        }
+        if (za || zb || zc || zd)
+            split(ot, i, v, tx, ty, tz);            /* near the eye, or crossing its plane */
+    }
+    return drawn;
+}
+
+/* point the GTE at something whose origin is (tx, ty, tz) from the eye */
+static void place(int tx, int ty, int tz)
+{
+    int *m = cam_m;
+
+    cam_tr[0] = (m[0] * tx + m[1] * ty + m[2] * tz) >> 12;
+    cam_tr[1] = (m[3] * tx + m[4] * ty + m[5] * tz) >> 12;
+    cam_tr[2] = (m[6] * tx + m[7] * ty + m[8] * tz) >> 12;
+    gte_matrix(m, cam_tr[0], cam_tr[1], cam_tr[2]);
+}
+
+/* cull the units in range against the view, project and draw the rest; returns the faces drawn */
+static int draw_world(u32 *ot)
+{
+    int c, s, u, x0, y0, z0, wx, wy, wz, vx, vy, vz, *m = cam_m, drawn = 0, above;
+
+    n_projected = n_drawn_units = n_buried = 0;
+    /* above ground, nothing wholly under the surface of every column around it shows */
+    above = camx >= 0 && camz >= 0 && camx < WX * BS && camz < WZ * BS && camy >> SH <= col_h[camz >> SH][camx >> SH];
+    place(-camx, -camy, -camz);                 /* corners are in world units: 64 blocks fit 16 bits */
+    for (c = 0; c < NCHUNK; c++) {
+        x0 = (c % NCX) * CHK;
+        z0 = (c / NCX) * CHK;
+        for (s = 0; s < 4; s++) {
+            u = c * 4 + s;
+            if (!uhas[u] || ufn[u] == 0)
+                continue;
+            y0 = s * 8;
+            if (above && y0 > chunk_deep[c]) {
+                n_buried++;
+                continue;
+            }
+            wx = (x0 + 4) * BS - camx; wy = (y0 + 4) * BS - camy; wz = (z0 + 4) * BS - camz;
+            vz = (m[6] * wx + m[7] * wy + m[8] * wz) >> 12;
+            if (vz < -URAD)
+                continue;                           /* behind the eye */
+            vx = (m[0] * wx + m[1] * wy + m[2] * wz) >> 12;
+            if ((vx < 0 ? -vx : vx) > (vz * 15 >> 4) + URAD * 11 / 8)
+                continue;                           /* off to the side (the view is 160 / 170 wide) */
+            vy = (m[3] * wx + m[4] * wy + m[5] * wz) >> 12;
+            if ((vy < 0 ? -vy : vy) > (vz * 3 >> 2) + URAD * 5 / 4)
+                continue;                           /* above or below (120 / 170) */
+            if (n_projected + ucn[u] > MAXP)
+                continue;
+            gte_rtpt(cverts + ucs[u] * 2, psxy + n_projected, psz + n_projected, ucn[u]);
+            drawn += emit(ot, u, n_projected, -camx, -camy, -camz);
+            n_projected += ucn[u];
+            n_drawn_units++;
+        }
     }
     return drawn;
 }
@@ -589,17 +889,12 @@ static void outline(int hx, int hy, int hz, int slots_at)
 static void setup_camera(void)
 {
     int sy = isin1k(yaw), cy = icos1k(yaw), sp = isin1k(pitch), cp = icos1k(pitch);
-    int ry[9], rx[9], m[9], tx, ty, tz;
+    int ry[9], rx[9];
 
     view_fx = sy * cp >> 12; view_fy = -sp; view_fz = cy * cp >> 12; view_sy = sy; view_cy = cy;
     ry[0] = cy; ry[1] = 0; ry[2] = -sy; ry[3] = 0; ry[4] = 4096; ry[5] = 0; ry[6] = sy; ry[7] = 0; ry[8] = cy;
     rx[0] = 4096; rx[1] = 0; rx[2] = 0; rx[3] = 0; rx[4] = cp; rx[5] = sp; rx[6] = 0; rx[7] = -sp; rx[8] = cp;
-    mat_mul(rx, ry, m);                         /* world -> camera: Rx(-pitch) Ry(-yaw) */
-    tx = ox * BS - camx;                        /* the corner cache's origin, relative to the eye */
-    ty = -camy;
-    tz = oz * BS - camz;
-    gte_matrix(m, (m[0] * tx + m[1] * ty + m[2] * tz) >> 12, (m[3] * tx + m[4] * ty + m[5] * tz) >> 12,
-               (m[6] * tx + m[7] * ty + m[8] * tz) >> 12);
+    mat_mul(rx, ry, cam_m);                     /* world -> camera: Rx(-pitch) Ry(-yaw) */
 }
 
 /* --------------------------------------------------------------------------------------------- HUD */
@@ -646,10 +941,11 @@ static void new_world(u32 s)
     t1 = HBLANKS();
     mesh_all();
     spawn();
-    dirty = 1;
     yaw = 128;
     pitch = -40;
     player();
+    setup_camera();
+    refresh(-1);
     printf("Frostdelve: world %d: generated in %d ms, meshed in %d ms, %d faces in the fullest chunk\n", (int)seed,
            (int)(((t1 - t0) & 0xFFFF) * 1000 / 15734), (int)(((HBLANKS() - t1) & 0xFFFF) * 1000 / 15734), max_faces);
 }
@@ -658,6 +954,7 @@ int main(void)
 {
     int d, k, i, hud = 1, hit, hx = 0, hy = 0, hz = 0, ex = 0, ey = 0, ez = 0, sel = 0, drawn = 0, hl;
     u32 *ot, t0, t1;
+    int work = 0, budget;
     char line[64], *s;
 
     gpu_init();
@@ -668,11 +965,9 @@ int main(void)
     gte_set_screen(SCREEN_W / 2 << 16, SCREEN_H / 2 << 16, 170);
     upload(TEX_X, 0, 64, 16, tile_strip);
     upload(CLUT_X, CLUT_Y, 256, 1, tile_cluts);
-    for (d = 0; d < 6; d++)
-        for (k = 0; k < 4; k++)
-            corner_delta[d][k] = (corner_off[d][k][1] * LW + corner_off[d][k][2]) * LW + corner_off[d][k][0];
     for (i = 0; i < 512; i++)
         fog[i] = i * 8 < FOG0 ? 256 : i * 8 > FOG1 ? 0 : (FOG1 - i * 8) * 256 / (FOG1 - FOG0);
+    make_colours();
     new_world(1225);
 
     for (;;) {
@@ -700,36 +995,26 @@ int main(void)
         }
 
         t0 = HBLANKS();
-        if (dirty || camx >> SH != built_x || camy >> SH != built_y || camz >> SH != built_z) {
-            gather();                               /* only when the camera changes block */
-            gathered = ncorner;
-            built_x = camx >> SH; built_y = camy >> SH; built_z = camz >> SH;
-            dirty = 0;
-        }
-        ncorner = gathered;
-        hl = -1;
-        if (hit && ncorner + 8 <= MAXC) {           /* the outline's corners join the batch */
-            hl = ncorner;
-            for (k = 0; k < 8; k++) {
-                verts[ncorner * 2] = VXY((hx - ox + (k & 1)) * BS, (hy + (k >> 1 & 1)) * BS);
-                verts[ncorner * 2 + 1] = (hz - oz + (k >> 2)) * BS;
-                ncorner++;
-            }
-        }
-        while (ncorner % 3) {                       /* RTPT takes three */
-            verts[ncorner * 2] = 0;
-            verts[ncorner * 2 + 1] = 0;
-            ncorner++;
-        }
         setup_camera();
-        gte_rtpt(verts, psxy, psz, ncorner);
+        n_picked = 0;
+        budget = FRAME_LINES - work;                /* what the last frame left over, so it never costs one */
+        refresh(budget > BUDGET ? BUDGET : budget < 8 ? 8 : budget);
         t1 = HBLANKS();
 
         ot = ots[frame_count & 1];
         frame_begin(RGB(5, 7, 18));
         ot_clear(ot, OT_N);
         nsplit = 0;
-        drawn = emit(ot);
+        drawn = draw_world(ot);
+        hl = -1;
+        if (hit) {                                  /* the outline's corners, after the world's */
+            hl = n_projected;
+            for (k = 0; k < 9; k++) {
+                cverts[(MAXC - 9 + k) * 2] = k < 8 ? VXY((hx + (k & 1)) * BS, (hy + (k >> 1 & 1)) * BS) : 0;
+                cverts[(MAXC - 9 + k) * 2 + 1] = k < 8 ? (hz + (k >> 2)) * BS : 0;
+            }
+            gte_rtpt(cverts + (MAXC - 9) * 2, psxy + hl, psz + hl, 9);
+        }
         ot_draw(ot, OT_N);
         if (hl >= 0)
             outline(hx, hy, hz, hl);
@@ -742,13 +1027,17 @@ int main(void)
             s = cat(line, "SEED ");
             num(s, (int)seed);
             text(8, 20, line, 1, RGB(160, 180, 210), RGB(110, 130, 170), BLEND_NONE);
-            s = cat(line, "SCAN ");
-            s = num(s, nscan);
-            s = cat(s, " FACING ");
-            s = num(s, nfacing);
+            s = cat(line, "UNITS ");
+            s = num(s, n_drawn_units);
+            s = cat(s, "/");
+            s = num(s, n_inrange);
+            s = cat(s, " BUR ");
+            s = num(s, n_buried);
+            s = cat(s, " STALE ");
+            s = num(s, n_stale);
             s = cat(s, " SPLIT ");
             s = num(s, nsplit);
-            s = cat(s, " PROJ+GATHER ");
+            s = cat(s, " REFRESH ");
             num(s, ((t1 - t0) & 0xFFFF) * 100 / 263);
             text(8, 32, line, 1, RGB(160, 180, 210), RGB(110, 130, 170), BLEND_NONE);
             s = cat(line, "BLOCK: ");
@@ -757,14 +1046,15 @@ int main(void)
             s = cat(line, "FACES ");
             s = num(s, drawn);
             s = cat(s, "  CORNERS ");
-            s = num(s, ncorner);
+            s = num(s, n_projected);
             s = cat(s, "  CPU ");
-            s = num(s, ((HBLANKS() - t0) & 0xFFFF) * 100 / 263);
+            s = num(s, work * 100 / 263);
             s = cat(s, "%  ");
             s = num(s, frame_flip_lines ? (15734 + frame_flip_lines / 2) / frame_flip_lines : 0);
             cat(s, " FPS");
             text(8, SCREEN_H - 18, line, 1, RGB(150, 170, 200), RGB(100, 120, 160), BLEND_NONE);
         }
+        work = ((HBLANKS() - t0) & 0xFFFF) - (int)((t1 - t0) & 0xFFFF);   /* all but the refresh */
         frame_end();
     }
     return 0;
