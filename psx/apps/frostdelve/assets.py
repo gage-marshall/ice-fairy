@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Frostdelve's block textures -> a C header (the SDK build: build/psx/gen/frostdelve/assets.h).
 
-Ten 16x16 tiles of pixel art, drawn procedurally here: each a 4bpp image with its own 16-colour palette.
+Fourteen 16x16 tiles of pixel art, drawn procedurally here: each a 4bpp image with its own 16-colour palette.
 They go to VRAM as one 256x16 4bpp strip (tile t at u = 16 t) and one row of 16 palettes.
 
 usage: assets.py out.h [--png preview.png]
@@ -11,7 +11,8 @@ import random, struct, sys
 T = 16
 random.seed(0xF057)
 
-TILES = ["STONE", "DIRT", "SNOW", "SNOW_SIDE", "ICE", "COAL", "GOLD", "CRYSTAL", "BEDROCK", "BRICK"]
+TILES = ["STONE", "DIRT", "SNOW", "SNOW_SIDE", "ICE", "COAL", "GOLD", "CRYSTAL", "BEDROCK", "BRICK",
+         "BLUE_ICE", "LOG_SIDE", "LOG_TOP", "NEEDLES"]
 
 
 def shades(c0, c1, n):
@@ -141,10 +142,59 @@ def brick():
     return pal, img
 
 
+def blue_ice():
+    """Glacier ice: deep blue, packed, with pale air-bubble flecks and long horizontal bands."""
+    pal = shades((20, 50, 120), (90, 160, 230), 7) + [(190, 230, 255)]
+    img = speckle(blank(), 1, 4, 0.7)
+    for y in (3, 10):                                   # pressure bands
+        for x in range(T):
+            img[(y + (x // 5) % 2) % T][x] = 5
+    for _ in range(7):
+        img[random.randrange(T)][random.randrange(T)] = random.choice((6, 7))
+    return pal, img
+
+
+def log_side():
+    pal = shades((36, 24, 18), (110, 80, 56), 7) + [(220, 230, 240)]
+    img = blank()
+    for x in range(T):
+        col = random.choice((1, 2, 2, 3, 4))
+        for y in range(T):
+            img[y][x] = max(0, min(6, col + random.choice((0, 0, 0, 1, -1))))
+    for x in range(0, T, random.choice((3, 4))):        # deep furrows in the bark
+        for y in range(T):
+            img[y][x] = 0
+    for _ in range(4):                                  # frost caught in the bark
+        x, y = random.randrange(T), random.randrange(T)
+        img[y][x] = 7
+    return pal, img
+
+
+def log_top():
+    pal = shades((60, 40, 26), (180, 140, 96), 7) + [(36, 24, 18)]
+    img = blank()
+    for y in range(T):
+        for x in range(T):
+            d = ((x - 7.5) ** 2 + (y - 7.5) ** 2) ** 0.5
+            img[y][x] = 7 if d > 6.8 else 2 + int(d) % 3 * 2 if int(d * 1.3) % 2 else 3 + int(d) % 2
+    return pal, img
+
+
+def needles():
+    """Spruce needles under snow: dark green clumps, snow lying on their upper edges."""
+    pal = shades((10, 34, 26), (40, 96, 64), 6) + [(200, 220, 235), (245, 250, 255)]
+    img = speckle(blank(), 0, 5, 0.2)
+    for _ in range(9):
+        x, y = random.randrange(T), random.randrange(T)
+        for i in range(random.randint(2, 4)):
+            img[y][(x + i) % T] = random.choice((6, 7))
+    return pal, img
+
+
 MAKERS = [stone, dirt, snow, snow_side, ice,
           lambda: ore([(20, 20, 24), (36, 36, 40), (14, 14, 18), (50, 50, 56)]),
           lambda: ore([(200, 150, 30), (250, 210, 70), (160, 110, 20), (255, 240, 150)]),
-          crystal, bedrock, brick]
+          crystal, bedrock, brick, blue_ice, log_side, log_top, needles]
 
 
 def rgb15(c):

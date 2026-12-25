@@ -118,7 +118,7 @@ it). `psx/apps/hostfiles` exercises every call and times it.
 
 - `psx/apps/hello_cube`: the template, about 100 lines.
 - `psx/apps/iceknot`: Ice Knot, 768-vertex morphing torus knots at 60 fps, with music and reverb.
-- `psx/apps/frostdelve`: Frostdelve, a voxel mining game at 30 fps in an endless world streamed in chunks; keeps it on the host (seed and
+- `psx/apps/frostdelve`: Frostdelve, a voxel mining game at 30 fps in an endless world of four biomes, streamed in chunks; keeps it on the host (seed and
   an edit log) when run with `--serve`.
 - `psx/apps/hostfiles`: every `host.h` call, with timings.
 - `psx/menu`: Cirno's Perfect Boot Disc, the SDK's first user: CD streaming, memory cards, a game.

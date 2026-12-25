@@ -1,8 +1,11 @@
 /*
  * Frostdelve: a voxel mining game under a polar night (tools/psxapp.py run frostdelve).
  *
- * The world is endless and 32 deep, generated from a seed: rolling snow fields, frozen ponds, caves, coal,
- * gold and frost crystals. Around the eye, a window of 8 x 8 chunks (8 x 8 columns each, 64 x 64 blocks)
+ * The world is endless and 32 deep, generated from a seed, in four biomes: tundra (rolling snow fields,
+ * frozen ponds), taiga (spruces), the frozen sea (pressure ridges, icebergs) and glaciers (blue ice under
+ * drifts, crevasses); below them caves, coal, gold and frost crystals. Round the spawn point it is all
+ * tundra. Where a view gets heavy (a forest, a glacier's wall), the fog draws in, from 28 blocks to 18 at
+ * most, and goes back out when it can. Around the eye, a window of 8 x 8 chunks (8 x 8 columns each, 64 x 64 blocks)
  * is kept in a ring: a chunk's slot is its position mod 8, so as the window follows you, the chunks
  * leaving it give their slots to the ones arriving. Background jobs generate those (a slice at a time)
  * and mesh them, nearest first, in what time each frame leaves over. Corners are relative to the
@@ -11,8 +14,8 @@
  *   - Chunks are meshed in units of 8 x 8 x 8 blocks: each keeps its exposed faces, sorted by direction,
  *     and re-meshes when a block in it changes. A chunk not loaded counts as solid, so the window's edge
  *     shows no walls; a neighbour that arrives later re-meshes it in the background. A job starts only
- *     if it should fit the frame (by what that kind took lately): generating two rows of a chunk takes
- *     up to 155 scanlines, meshing a unit 128. Walking flat out, the jobs keep up at 30 fps.
+ *     if it should fit the frame (by what that kind took lately): generating a row of a chunk takes up
+ *     to about 120 scanlines (with its trees), meshing a unit 128.
  *   - Edits are kept for 8,192 blocks, within 32,767 blocks of the spawn point.
  *   - Each unit also keeps the faces that face the camera, with their corners.
  *     Which faces those are depends only on the camera's block clamped to the unit's span, so moving
@@ -45,7 +48,8 @@
 #define WY      32
 #define BS      128                 /* a block, in GTE units (and world units) */
 #define SH      7                   /* log2(BS) */
-#define R       28                  /* view radius, blocks */
+#define R       28                  /* view radius, blocks, at most (the window keeps this much round you) */
+#define RMIN    18                  /* and at least: heavy views draw the fog in, as far as this */
 #define CHK     8                   /* chunk: 8 x 8 columns, full height */
 #define NCX     (WX / CHK)
 #define NCZ     (WZ / CHK)
@@ -65,7 +69,7 @@
 #define NEAR    86                  /* RTPT's divide saturates below H / 2 (85): nearer corners are wrong */
 #define SNEAR   16                  /* split pieces are projected in C, exactly, down to this */
 #define FOG0    (6 * BS)
-#define FOG1    (R * BS - 64)
+#define FOG1    (view_r * BS - 64)
 #define TEX_X   768                 /* the tile strip: texture page 12, 4bpp */
 #define CLUT_X  768
 #define CLUT_Y  484
@@ -82,20 +86,26 @@
 #define TURN    24
 #define LOOK    16
 
-enum { AIR, STONE, DIRT, SNOWY, ICE, COAL, GOLD, CRYSTAL, BEDROCK, BRICK, NBLOCK };
+enum { AIR, STONE, DIRT, SNOWY, ICE, COAL, GOLD, CRYSTAL, BEDROCK, BRICK, SNOW, BLUE_ICE, LOG, NEEDLES, NBLOCK };
 
 static char *block_name[NBLOCK] = { "AIR", "STONE", "DIRT", "SNOWY DIRT", "ICE", "COAL ORE", "GOLD ORE",
-                                    "FROST CRYSTAL", "BEDROCK", "SNOW BRICK" };
+                                    "FROST CRYSTAL", "BEDROCK", "SNOW BRICK", "SNOW", "GLACIER ICE", "SPRUCE LOG",
+                                    "SPRUCE NEEDLES" };
 /* tiles: top, sides, bottom */
 static unsigned char block_tile[NBLOCK][3] = {
     { 0, 0, 0 }, { TILE_STONE, TILE_STONE, TILE_STONE }, { TILE_DIRT, TILE_DIRT, TILE_DIRT },
     { TILE_SNOW, TILE_SNOW_SIDE, TILE_DIRT }, { TILE_ICE, TILE_ICE, TILE_ICE },
     { TILE_COAL, TILE_COAL, TILE_COAL }, { TILE_GOLD, TILE_GOLD, TILE_GOLD },
     { TILE_CRYSTAL, TILE_CRYSTAL, TILE_CRYSTAL }, { TILE_BEDROCK, TILE_BEDROCK, TILE_BEDROCK },
-    { TILE_BRICK, TILE_BRICK, TILE_BRICK },
+    { TILE_BRICK, TILE_BRICK, TILE_BRICK }, { TILE_SNOW, TILE_SNOW, TILE_SNOW },
+    { TILE_BLUE_ICE, TILE_BLUE_ICE, TILE_BLUE_ICE }, { TILE_LOG_TOP, TILE_LOG_SIDE, TILE_LOG_TOP },
+    { TILE_NEEDLES, TILE_NEEDLES, TILE_NEEDLES },
 };
-static int placeable[] = { STONE, DIRT, ICE, BRICK, CRYSTAL, GOLD };
-#define NPLACE 6
+static int placeable[] = { STONE, DIRT, SNOW, ICE, BLUE_ICE, BRICK, LOG, NEEDLES, CRYSTAL, GOLD };
+#define NPLACE 10
+
+enum { B_TUNDRA, B_SEA, B_GLACIER, B_TAIGA };
+static char *biome_name[] = { "TUNDRA", "FROZEN SEA", "GLACIER", "TAIGA" };
 
 /* directions: -x +x -y(top: y grows downward) +y(bottom) -z +z */
 static int ndx[6] = { -1, 1, 0, 0, 0, 0 }, ndy[6] = { 0, 0, -1, 1, 0, 0 }, ndz[6] = { 0, 0, 0, 0, -1, 1 };
@@ -132,13 +142,14 @@ static unsigned char chunk_deep[NCHUNK];            /* the deepest of those in a
 #define OX      (wcx0 * CHK)                        /* the floating origin: corners are relative to it */
 #define OZ      (wcz0 * CHK)
 static short slot_cx[NCHUNK], slot_cz[NCHUNK];
-static unsigned char slot_rows[NCHUNK];     /* generation: rows of columns done (2 a job); 9 = loaded */
+static unsigned char slot_rows[NCHUNK];     /* generation: rows of columns done (1 a job); 9 = loaded */
 static unsigned char slot_mesh[NCHUNK];     /* its units meshed, of 4 */
 static unsigned char slot_dirty[NCHUNK];    /* units to re-mesh: a neighbour arrived after they were meshed */
 static int wcx0, wcz0, have_window;         /* the window's first chunk */
 static int jobs_left;
 static int job_est[3] = { 60, 60, 60 };     /* scanlines a job of each kind (generate, mesh, re-mesh) takes */
 int job_max[3], job_count[3];               /* for the host */
+static u32 job_lines;                       /* all jobs' scanlines (each is short, so this does not wrap) */
 
 /* Edits, kept in memory as well as on the host: a chunk generated again (it left the window and came
    back) gets them. */
@@ -171,6 +182,7 @@ static int px, py, pz, vy, on_ground;           /* the player's feet */
 static int view_fx, view_fy, view_fz, view_sy, view_cy;     /* this frame's view direction, 4096 long */
 static int n_inrange, n_drawn_units, n_stale, n_picked, n_projected, n_buried;
 static int stat_work;                           /* the last frame's work, scanlines (for the host) */
+static int view_r = R;                          /* the view radius now, blocks */
 
 
 /* ------------------------------------------------------------------------------------- the world */
@@ -231,30 +243,143 @@ static int noise3(unsigned char *lat, int x, int y, int z, int sh)      /* x, z:
     return v[0] + ((v[1] - v[0]) * fy >> 8);
 }
 
+/* The biomes come from two broad noises: elevation (frozen sea low, tundra and taiga between, glacier
+   high) and moisture (taiga where wet). Heights blend across the edges, so the land slopes down to the
+   sea ice and up onto the glacier. Round the spawn point it is all tundra, as the first world was. */
+#define SEA_E   100                 /* elevation below: frozen sea */
+#define GLA_E   165                 /* above: glacier */
+#define TAI_M   145                 /* moisture above: taiga */
+
+static int clamp256(int v) { return v < 0 ? 0 : v > 256 ? 256 : v; }
+
+/* column (x, z): its biome; its surface (the first solid y); *cut: blocks carved below it (a crevasse);
+   *berg: the iceberg's height above the sea ice, if one stands there */
+static int surface(int x, int z, int *h, int *cut, int *berg)
+{
+    int n4 = noise2(x, z, 4, 1), n2 = noise2(x, z, 2, 2), e, m, d, k, sw, gw, ht, r, bx, bz, bc, rad;
+    u32 hb;
+
+    ht = 9 + (n4 * 6 + n2 * 2) / 256;                       /* the tundra's: 9..16 */
+    e = (noise2(x, z, 7, 7) * 3 + noise2(x, z, 5, 11)) >> 2;
+    m = noise2(x, z, 6, 8);
+    d = x - 32 < 0 ? 32 - x : x - 32;
+    k = z - 32 < 0 ? 32 - z : z - 32;
+    d = d > k ? d : k;
+    k = d < 48 ? 0 : d > 112 ? 256 : (d - 48) * 4;         /* home: tundra, fading out from 48 blocks */
+    e = 135 + ((e - 135) * k >> 8);
+    m = 100 + ((m - 100) * k >> 8);
+    sw = smooth8(clamp256((SEA_E + 20 - e) * 256 / 20));   /* down to the sea, over 20 of elevation */
+    gw = smooth8(clamp256((e - (GLA_E - 15)) * 256 / 15)); /* up onto the glacier */
+    *h = ht + ((16 - ht) * sw >> 8) + ((5 + n4 / 192 - ht) * gw >> 8);    /* the glacier's top: 5..6, flat */
+    *cut = *berg = 0;
+    if (e < SEA_E) {
+        r = noise2(x, z, 3, 10) - 128;                      /* pressure ridges: where a noise crosses */
+        r = r < 0 ? -r : r;
+        if (r < 6)
+            *h -= 1 + (r < 2);
+        if (e < SEA_E - 12) {                               /* icebergs: one a 32-block cell, maybe */
+            bx = x >> 5; bz = z >> 5;
+            hb = hash3(bx, 55, bz);
+            if ((hb & 3) == 0) {
+                bc = (bx << 5) + 8 + (hb >> 4 & 15);
+                k = (bz << 5) + 8 + (hb >> 8 & 15);
+                rad = 2 + (hb >> 12 & 3);
+                d = (x - bc) * (x - bc) + (z - k) * (z - k);
+                if (d < rad * rad + rad) {
+                    *berg = 2 + (rad * rad + rad - d) * 6 / (rad * rad + rad) + (hash3(x, 56, z) & 1);
+                    *h = 16 - *berg;
+                }
+            }
+        }
+        return B_SEA;
+    }
+    if (e > GLA_E) {
+        r = noise2(x, z, 3, 9) - 128;                       /* crevasses: narrow, winding */
+        r = r < 0 ? -r : r;
+        if (r < 5)
+            *cut = 9 - r;
+        return B_GLACIER;
+    }
+    return m > TAI_M ? B_TAIGA : B_TUNDRA;
+}
+
+/* the spruces whose needles reach rows z0 + r0 .. z0 + r1 - 1 of the chunk at x0: one may stand in each
+   8 x 8 cell (nine in ten do), anywhere but its edge, if that is taiga */
+static void trees(int x0, int z0, int r0, int r1)
+{
+    int cx, cz, tx, tz, h, cut, berg, n, i, t, r, dx, dz, y, x, z;
+    u32 hb;
+
+    for (cz = (z0 + r0 - 3) >> 3; cz <= (z0 + r1 + 2) >> 3; cz++)
+        for (cx = (x0 - 3) >> 3; cx <= (x0 + CHK + 2) >> 3; cx++) {
+            hb = hash3(cx, 77, cz);
+            tx = (cx << 3) + 1 + (hb >> 8 & 7) % 6;
+            tz = (cz << 3) + 1 + (hb >> 11 & 7) % 6;
+            if ((hb & 255) > 230 || surface(tx, tz, &h, &cut, &berg) != B_TAIGA || h >= 15)
+                continue;
+            n = 4 + (hb >> 14 & 3);                         /* trunk height: 4..7 */
+            for (z = tz - 2; z <= tz + 2; z++) {
+                if (z < z0 + r0 || z >= z0 + r1)
+                    continue;
+                for (x = tx - 2; x <= tx + 2; x++) {
+                    if (x < x0 || x >= x0 + CHK)
+                        continue;
+                    dx = x - tx < 0 ? tx - x : x - tx;
+                    dz = z - tz < 0 ? tz - z : z - tz;
+                    for (i = 1; i <= n + 1; i++) {          /* i blocks above the ground */
+                        y = h - i;
+                        if (y < 0)
+                            break;
+                        if (!dx && !dz && i <= n) {
+                            W(x, y, z) = LOG;
+                            continue;
+                        }
+                        if (i < 3)
+                            continue;
+                        t = n + 1 - i;                      /* from the top: a spruce's tiers */
+                        r = t == 0 ? 0 : t >= 4 && !(t & 1) ? 2 : 1;      /* wide only low down */
+                        if (dx <= r && dz <= r && !(dx == 2 && dz == 2) && W(x, y, z) == AIR)
+                            W(x, y, z) = NEEDLES;
+                    }
+                }
+            }
+        }
+}
+
 /* rows z0 + r0 .. z0 + r1 - 1 of slot c's chunk */
 static void gen_rows(int c, int r0, int r1)
 {
-    int x0 = CX0(c), z0 = CZ0(c), x, y, z, h, r;
+    int x0 = CX0(c), z0 = CZ0(c), x, y, z, h, r, b, cut, berg, top, deep;
     unsigned char *col;
 
     lattice(lat_a, 3, 0, x0, z0);
     lattice(lat_b, 2, 99, x0, z0);
     for (z = z0 + r0; z < z0 + r1; z++)
         for (x = x0; x < x0 + CHK; x++) {
-            h = 9 + (noise2(x, z, 4, 1) * 6 + noise2(x, z, 2, 2) * 2) / 256;   /* the surface: 9..16 */
+            b = surface(x, z, &h, &cut, &berg);
+            top = b == B_SEA ? 17 : b == B_GLACIER ? h + 6 : h + 3;     /* the cover's last block */
+            deep = b == B_SEA ? 19 : b == B_GLACIER ? h + 7 : h + 2;    /* caves below this */
             for (y = 0; y < WY; y++) {
                 col = &W(x, y, z);
-                if (y < h)
+                if (y < h || (cut && y < h + cut))
                     *col = AIR;
+                else if (b == B_SEA)
+                    *col = berg && y < 16 ? (y == h ? SNOW : BLUE_ICE) : y <= top ? ICE : DIRT;
+                else if (b == B_GLACIER && y <= top)
+                    *col = y == h && noise2(x, z, 3, 12) > 140 ? SNOW : BLUE_ICE;   /* drifts on bare ice */
                 else if (y == h)
                     *col = h >= 15 ? ICE : SNOWY;                  /* low ground: frozen ponds */
-                else if (y <= h + 3)
+                else if (y <= top)
                     *col = h >= 15 && y == h + 1 ? ICE : DIRT;
+                if (y < h || (cut && y < h + cut) || y <= top)
+                    continue;
+                if (b == B_SEA && y <= 19)
+                    *col = DIRT;                                    /* the sea bed */
                 else if (y == WY - 1 || (y == WY - 2 && (hash3(x, y, z) & 1)))
                     *col = BEDROCK;
                 else {
                     *col = STONE;
-                    if (y > h + 2 && y < WY - 2 &&
+                    if (y > deep && y < WY - 2 &&
                         (noise3(lat_a, x - x0, y, z - z0, 3) * 3 + noise3(lat_b, x - x0, y, z - z0, 2)) / 4 > 162) {
                         *col = AIR;                                 /* caves */
                         continue;
@@ -269,6 +394,7 @@ static void gen_rows(int c, int r0, int r1)
                 }
             }
         }
+    trees(x0, z0, r0, r1);
 }
 
 static int loaded(int x, int z)                 /* is column (x, z) generated? */
@@ -465,7 +591,7 @@ static int in_window(int cx, int cz)            /* does the ring hold chunk (cx,
     return slot_cx[c] == cx && slot_cz[c] == cz;
 }
 
-/* a generation job: two rows of columns, or (the fifth) the chunk's edits and columns; then the
+/* a generation job: a row of columns, or (the ninth) the chunk's edits and columns; then the
    neighbours meshed without it get re-meshed */
 static void gen_step(int c)
 {
@@ -473,8 +599,8 @@ static void gen_step(int c)
     int x, z, k, n, cx, cz;
 
     if (slot_rows[c] < 8) {
-        gen_rows(c, slot_rows[c], slot_rows[c] + 2);
-        slot_rows[c] += 2;
+        gen_rows(c, slot_rows[c], slot_rows[c] + 1);
+        slot_rows[c]++;
         return;
     }
     apply_edits(c);
@@ -515,7 +641,7 @@ static int chunk_dist(int c)                    /* blocks, eye to the chunk's ce
 /* The world's background work, nearest first, for up to `budget` scanlines (< 0: all of it): generate
    chunks, mesh them once their neighbours are loaded, re-mesh units a neighbour arrived after. A job
    starts only if it should fit (by the most it took lately), so a frame is not overrun; but one runs at
-   least every fourth frame, so a busy view still gets its world. */
+   least every sixth frame, so a busy view still gets its world. */
 static void world_jobs(int budget)
 {
     static int idle;
@@ -541,7 +667,7 @@ static void world_jobs(int budget)
         if (best < 0)
             return;
         kind = slot_rows[best] < 9 ? 0 : slot_mesh[best] < 4 ? 1 : 2;
-        if (budget >= 0 && ((HBLANKS() - t0) & 0xFFFF) + job_est[kind] > (u32)budget && ++idle < 4)
+        if (budget >= 0 && ((HBLANKS() - t0) & 0xFFFF) + job_est[kind] > (u32)budget && ++idle < 6)
             return;
         idle = 0;
         t = HBLANKS();
@@ -559,9 +685,10 @@ static void world_jobs(int budget)
             ukey[best * 4 + k][0] = -32768;         /* re-pick it; draw the old pick meanwhile */
         }
         dt = (HBLANKS() - t) & 0xFFFF;
-        job_est[kind] = dt > job_est[kind] ? dt : job_est[kind] - (job_est[kind] >> 4);
+        job_est[kind] = dt > job_est[kind] ? dt : job_est[kind] - (job_est[kind] >> 6);   /* slow to trust */
         job_max[kind] = dt > job_max[kind] ? dt : job_max[kind];
         job_count[kind]++;
+        job_lines += dt;
     }
 }
 
@@ -608,15 +735,24 @@ static void follow(void)
     }
 }
 
-static void spawn(void)                         /* on the ground of the column at (px, pz) */
+static int box_hits(int x, int y, int z);
+
+static void spawn(void)                         /* on the ground near (px, pz): not in a tree, nor on one */
 {
-    int y;
+    int y, k, b;
 
     px = (px & ~(BS - 1)) + BS / 2;
     pz = (pz & ~(BS - 1)) + BS / 2;
-    for (y = 0; y < WY && !solid(px >> SH, y, pz >> SH); y++)
-        ;
-    py = y * BS;
+    for (k = 0; k < 8; k++, px += BS) {
+        for (y = 0; y < WY; y++) {
+            b = loaded(px >> SH, pz >> SH) ? W(px >> SH, y, pz >> SH) : BEDROCK;
+            if (b != AIR && b != NEEDLES && b != LOG)
+                break;
+        }
+        py = y * BS;
+        if (!box_hits(px, py, pz))
+            break;
+    }
     vy = 0;
 }
 
@@ -720,7 +856,7 @@ static int chunk_in_range(int c)                /* any column of it within R blo
 
     dx = bx < x0 ? x0 - bx : bx > x0 + CHK - 1 ? bx - (x0 + CHK - 1) : 0;
     dz = bz < z0 ? z0 - bz : bz > z0 + CHK - 1 ? bz - (z0 + CHK - 1) : 0;
-    return dx * dx + dz * dz <= (R + 1) * (R + 1);
+    return dx * dx + dz * dz <= (view_r + 1) * (view_r + 1);
 }
 
 static void new_stamp(void)
@@ -1467,6 +1603,35 @@ static void load_player(void)
     px = pos[0]; py = pos[1]; pz = pos[2]; yaw = pos[3] & 1023; pitch = pos[4];
 }
 
+static void set_fog(void)                       /* the fog: clear to FOG0, gone by the view radius */
+{
+    int i;
+
+    for (i = 0; i < 512; i++)
+        fog[i] = i * 8 < FOG0 ? 256 : i * 8 > FOG1 ? 0 : (FOG1 - i * 8) * 256 / (FOG1 - FOG0);
+}
+
+/* The view distance follows the work: past 82% of a frame on average the fog comes in two blocks, under
+   64% it goes back out one, a few times a second at most. Fewer blocks in view cost less, quadratically. */
+static void adapt_view(int work)
+{
+    static int avg = 300, wait;
+
+    if (work > 700)
+        return;                                 /* not a frame's work: a halt, or a host call, stopped it */
+    avg += (work - avg) >> 3;
+    if (++wait < 12)
+        return;
+    if (avg > 430 && view_r > RMIN)
+        view_r -= 2;
+    else if (avg < 335 && view_r < R)
+        view_r++;
+    else
+        return;
+    wait = 0;
+    set_fog();
+}
+
 static void splash(char *what)
 {
     frame_begin(RGB(4, 6, 16));
@@ -1499,7 +1664,7 @@ static void new_world(u32 s)
     load_player();
     camx = px;
     camz = pz;
-    t0 = HBLANKS();
+    t0 = job_lines;
     follow();
     world_jobs(-1);                                 /* the window round you, all of it */
     if (py < 0 || box_hits(px, py, pz))
@@ -1514,7 +1679,7 @@ static void new_world(u32 s)
     setup_camera();
     refresh(-1);
     printf("Frostdelve: world %d: 64 chunks generated and meshed in %d ms, %d faces in the fullest unit\n",
-           (int)seed, (int)(((HBLANKS() - t0) & 0xFFFF) * 1000 / 15734), max_faces);
+           (int)seed, (int)((job_lines - t0) * 1000 / 15734), max_faces);
 }
 
 int main(void)
@@ -1532,8 +1697,7 @@ int main(void)
     gte_set_screen(SCREEN_W / 2 << 16, SCREEN_H / 2 << 16, 170);
     upload(TEX_X, 0, 64, 16, tile_strip);
     upload(CLUT_X, CLUT_Y, 256, 1, tile_cluts);
-    for (i = 0; i < 512; i++)
-        fog[i] = i * 8 < FOG0 ? 256 : i * 8 > FOG1 ? 0 : (FOG1 - i * 8) * 256 / (FOG1 - FOG0);
+    set_fog();
     make_colours();
     make_stars();
     if (host_load("last-world", &seed, 4) != 4)
@@ -1605,6 +1769,8 @@ int main(void)
             text_outline(8, 6, "FROSTDELVE", 1, RGB(255, 255, 255), RGB(150, 210, 255), RGB(10, 20, 60), 0, 0);
             s = cat(line, "SEED ");
             s = num(s, (int)seed);
+            s = cat(s, "  ");
+            s = cat(s, biome_name[surface(camx >> SH, camz >> SH, &k, &i, &d)]);
             if (edit_fd >= 0)
                 cat(s, "  KEPT ON THE HOST");
             text(8, 20, line, 1, RGB(160, 180, 210), RGB(110, 130, 170), BLEND_NONE);
@@ -1618,8 +1784,8 @@ int main(void)
             s = num(s, n_stale);
             s = cat(s, " JOBS ");
             s = num(s, jobs_left);
-            s = cat(s, " REFRESH ");
-            num(s, ((t1 - t0) & 0xFFFF) * 100 / 263);
+            s = cat(s, " VIEW ");
+            num(s, view_r);
             text(8, 32, line, 1, RGB(160, 180, 210), RGB(110, 130, 170), BLEND_NONE);
             s = cat(line, "BLOCK: ");
             cat(s, block_name[placeable[sel]]);
@@ -1639,6 +1805,7 @@ int main(void)
             save_player();
         work = ((HBLANKS() - t0) & 0xFFFF) - (int)((t1 - t0) & 0xFFFF);   /* all but refresh and jobs */
         stat_work = work;
+        adapt_view(work);
         frame_end();
     }
     return 0;
