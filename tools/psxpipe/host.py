@@ -306,12 +306,61 @@ class Psx:
             raise PsxError(f"{path}: not a PS-X EXE")
         return self._start(MON_EXEC, data, settle)
 
-    def disc_boot(self, loader=None, settle=1.0):
+    def disc_boot(self, loader=None, settle=1.0, log=False):
         """Reset into a fresh monitor (if a program ran before), then boot the disc in the drive past the
         shell's licence check: the monitor runs the loader (build/psx/discboot.bin), which unlocks the drive,
-        reads SYSTEM.CNF and starts its EXE. Returns the EXE's pc."""
-        data = open(loader or os.path.join(ROOT, "build/psx/discboot.bin"), "rb").read()
+        reads SYSTEM.CNF and starts its EXE. Returns the EXE's pc. log=True runs discboot_log.bin instead,
+        which records every CD command; read it back with discboot_log()."""
+        name = "build/psx/discboot_log.bin" if log else "build/psx/discboot.bin"
+        data = open(loader or os.path.join(ROOT, name), "rb").read()
+        self._log_from = len(self.events)
         return self._start(MON_DISCBOOT, data, settle, timeout=120)
+
+    CD_NAMES = {0x01: "GetStat", 0x02: "Setloc", 0x06: "ReadN", 0x09: "Pause", 0x0A: "Init", 0x0E: "Setmode",
+                0x1A: "GetID", **{0x50 + i: f"Unlock{i}" for i in range(7)}}
+
+    def discboot_log(self):
+        """The log of the last disc_boot(log=True) as text lines: each CD command with its first reply
+        (INT type and bytes), GetID's verdict, unlock attempts and sector reads; repeats are folded."""
+        ev = [v for r, v, t in self.events[getattr(self, "_log_from", 0):] if r == 0x0F10 and v >> 24 in
+              (0xC0, 0xC1, 0xD0, 0xD1, 0xD2, 0xD3, 0xF0, 0xA0, 0xA1, 0xA2, 0xA3, 0xEE)]
+        b = lambda v: ((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF)
+        nxt = lambda i, k: b(ev[i + 1]) if i + 1 < len(ev) and ev[i + 1] >> 24 == k else (0, 0, 0)
+        lines, i = [], 0
+        while i < len(ev):
+            v = ev[i]; k = v >> 24; x, y, z = b(v); i += 1
+            if k == 0xC0:
+                r1 = nxt(i - 1, 0xC1)
+                if i < len(ev) and ev[i] >> 24 == 0xC1:
+                    i += 1
+                s = f"{self.CD_NAMES.get(x, f'cmd {x:#04x}'):8s} -> INT{y >> 4} stat {z:02x}" + (
+                    f" err {r1[0]:02x}" if y >> 4 == 5 else "")
+            elif k == 0xD0:
+                r1, r2, r3 = nxt(i - 1, 0xD1), nxt(i, 0xD2), nxt(i + 1, 0xD3)
+                while i < len(ev) and ev[i] >> 24 in (0xD1, 0xD2, 0xD3):
+                    i += 1
+                s = (f"  GetID verdict: INT{x} ({y} bytes) {z:02x} {r1[0]:02x} {r1[1]:02x} {r1[2]:02x} "
+                     f"{bytes(c for c in r2 + r3[:1] if 32 <= c < 127)!r}")
+            elif k == 0xF0:
+                s = f"--- unlock attempt {x + 1}: {['of America', '(Europe)', 'Inc.'][x]!r} ---"
+            elif k == 0xA0:
+                s = f"read at {x:02x}:{y:02x}:{z:02x}"
+            elif k == 0xA1:
+                s = f"  read stopped: INT{x} stat {y:02x} err {z:02x}"
+            elif k == 0xA2:
+                s = f"  dropped sector {x:02x}:{y:02x}:{z:02x} (not the one asked for)"
+            elif k == 0xA3:
+                s = f"  read {'ok' if (x << 8 | y) == 0 else 'FAILED'}" + (f", {z} stale sectors dropped" if z else "")
+            elif k == 0xEE:
+                code = x << 16 | y << 8 | z
+                s = "loader returned " + ("ok" if code == 0 else ACK_ERRORS.get(code, f"error {code}"))
+            else:
+                continue
+            if lines and lines[-1][0] == s:
+                lines[-1][1] += 1
+            else:
+                lines.append([s, 1])
+        return [s + (f"  (x{n})" if n > 1 else "") for s, n in lines]
 
     def _start(self, typ, data, settle, timeout=None):
         self.ensure_monitor()

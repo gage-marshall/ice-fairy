@@ -23,6 +23,18 @@
  */
 #include "mon.h"
 
+/*
+ * DISCBOOT_LOG (build/psx/discboot_log.bin): every CD command and reply, GetID's verdict, each unlock
+ * attempt and each sector read go to the board's EVENT register (W 0x0F10) as one word each,
+ * kind << 24 | three bytes; PSX.discboot_log() in tools/psxpipe/host.py turns them back into text.
+ */
+#ifdef DISCBOOT_LOG
+#define LOG(k, a, b, c) (*(volatile unsigned long *)0xBF000F10 = \
+    (unsigned long)(k) << 24 | ((a) & 0xFF) << 16 | ((b) & 0xFF) << 8 | ((c) & 0xFF))
+#else
+#define LOG(k, a, b, c) ((void)0)
+#endif
+
 typedef unsigned char u8;
 typedef unsigned long u32;
 
@@ -88,6 +100,8 @@ static int cmd(int c, u8 *p, int np)
     CD_REG1 = c;
     while ((f = wait_irq()) == 1)       /* a data-ready left over from a read */
         ;
+    LOG(0xC0, c, f << 4 | (resp_n & 0xF), resp[0]);
+    LOG(0xC1, resp[1], resp[2], resp[3]);
     return f;
 }
 
@@ -112,6 +126,7 @@ static int read_once(u32 lba, u32 n, u8 *dst)
     p[0] = bcd(lba / 4500);
     p[1] = bcd(lba / 75 % 60);
     p[2] = bcd(lba % 75);
+    LOG(0xA0, p[0], p[1], p[2]);
     if (cmd(0x02, p, 3) != 3 || cmd(0x06, 0, 0) != 3)  /* Setloc, ReadN */
         return -1;
     while (n != 0 && stale < 16) {
@@ -119,8 +134,10 @@ static int read_once(u32 lba, u32 n, u8 *dst)
            the drive seeks, and may still be spinning up to double speed. Allow ~5 s for it. */
         for (wait = 0; (f = wait_irq()) == 0 && wait < 10; wait++)
             ;
-        if (f != 1)
+        if (f != 1) {
+            LOG(0xA1, f, resp[0], resp[1]);
             break;
+        }
         CD_STAT = 0;
         CD_REG3 = 0x80;                 /* want data */
         while (!(CD_STAT & 0x40))
@@ -137,6 +154,7 @@ static int read_once(u32 lba, u32 n, u8 *dst)
             ;
         CD_REG3 = 0x00;
         if (RAW[0] != p[0] || RAW[1] != p[1] || RAW[2] != p[2]) {
+            LOG(0xA2, RAW[0], RAW[1], RAW[2]);
             stale++;
             continue;
         }
@@ -154,6 +172,7 @@ static int read_once(u32 lba, u32 n, u8 *dst)
     f = cmd(0x09, 0, 0);                /* Pause: INT3, then INT2 after any INT1s still queued */
     while (f != 2 && f != 0)
         f = wait_irq();
+    LOG(0xA3, n >> 8, n, stale);
     return n == 0 ? 0 : -1;
 }
 
@@ -197,6 +216,10 @@ static int getid(void)
     for (tries = 0; tries < 400; tries++) {         /* ~50 ms each on hardware: the drive restarts its spin-up and region check on every console reset, and takes seconds */
         if (cmd(0x1A, 0, 0) == 3) {
             f = wait_irq();
+            LOG(0xD0, f, resp_n, resp[0]);
+            LOG(0xD1, resp[1], resp[2], resp[3]);
+            LOG(0xD2, resp[4], resp[5], resp[6]);
+            LOG(0xD3, resp[7], 0, 0);
             if (f == 2)
                 return 2;
             if (f == 5 && resp_n >= 8)
@@ -323,7 +346,7 @@ static u32 hex(u8 *p, u32 dflt)
  * Unlock, read SYSTEM.CNF, SetConf, load the boot EXE. On success fills pc/sp/gp and returns 0, ready for
  * the caller to start it; otherwise a MON_E_ code.
  */
-long discboot(u32 *pc, u32 *sp, u32 *gp)
+static long boot_disc(u32 *pc, u32 *sp, u32 *gp)
 {
     static char *area[3] = { "of America", "(Europe)", "Inc." };
     u8 mode = 0xA0;                     /* double speed, whole sectors (read_sectors checks each header) */
@@ -345,6 +368,7 @@ long discboot(u32 *pc, u32 *sp, u32 *gp)
         return MON_E_DISC;
     if (i == 5) {                       /* the shell would stop here */
         for (i = 0; i < 3; i++) {
+            LOG(0xF0, i, 0, 0);
             unlock(area[i]);
             if (read_sectors(16, 1, SECT) == 0)
                 break;
@@ -411,4 +435,12 @@ long discboot(u32 *pc, u32 *sp, u32 *gp)
     I_STAT = ~4;
     *sp = stack;                        /* boot_system: s_addr = STACK, s_size = 0 */
     return 0;
+}
+
+long discboot(u32 *pc, u32 *sp, u32 *gp)
+{
+    long r = boot_disc(pc, sp, gp);
+
+    LOG(0xEE, r >> 16, r >> 8, r);
+    return r;
 }

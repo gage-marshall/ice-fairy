@@ -153,13 +153,21 @@ def psx_run(exe: str, settle_seconds: float = 2.0) -> str:
 
 
 @tool
-def psx_disc_boot(settle_seconds: float = 2.0) -> str:
-    """Boot the disc in the console's drive without the shell's licence check (no modchip): reset into a fresh monitor, unlock the CD controller ($50-$56), read SYSTEM.CNF and start its EXE. Needs build/psx/discboot.bin (psx_build). Returns the console output after settle_seconds, and the stop report if it crashed."""
+def psx_disc_boot(settle_seconds: float = 2.0, log: bool = False) -> str:
+    """Boot the disc in the console's drive without the shell's licence check (no modchip): reset into a fresh monitor, unlock the CD controller ($50-$56), read SYSTEM.CNF and start its EXE. Needs build/psx/discboot.bin (psx_build). log=True uses discboot_log.bin and also returns every CD command and reply, GetID's verdict, the unlock attempts and each sector read, also when the boot fails. Returns the console output after settle_seconds, and the stop report if it crashed."""
     p = psx()
     p.stops.clear()
-    pc = p.disc_boot(settle=0)
+    try:
+        pc = p.disc_boot(settle=0, log=log)
+    except PsxError as e:
+        if not log:
+            raise
+        time.sleep(0.5)
+        return "\n".join([f"disc boot failed: {e}", "--- CD log ---", *p.discboot_log(),
+                          "--- console ---", p.read_tty().rstrip()])
     stop = p.wait_stop(settle_seconds)
-    out = [f"disc EXE started at pc={pc:#010x}", "--- console ---", p.read_tty().rstrip()]
+    out = [f"disc EXE started at pc={pc:#010x}"] + (["--- CD log ---", *p.discboot_log()] if log else []) + [
+        "--- console ---", p.read_tty().rstrip()]
     if stop:
         out += ["--- stopped ---", stop.describe()]
     else:

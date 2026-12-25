@@ -36,6 +36,10 @@ $CC -o $O/discboot_entry.o psx/mon/discboot_entry.s
 $CC -O2 -o $O/discboot.o psx/mon/discboot.c
 $LD -T 801f8000 -e discboot_entry -o $O/discboot.out $O/discboot_entry.o $O/discboot.o
 python3 tools/ecoff.py bin $O/discboot.out $O/discboot.bin --base 0x801F8000 --limit 0x801FD000
+# the same loader logging every CD command to the board's EVENT register (PSX.disc_boot(log=True))
+$CC -O2 -DDISCBOOT_LOG -o $O/discboot_log.o psx/mon/discboot.c
+$LD -T 801f8000 -e discboot_entry -o $O/discboot_log.out $O/discboot_entry.o $O/discboot_log.o
+python3 tools/ecoff.py bin $O/discboot_log.out $O/discboot_log.bin --base 0x801F8000 --limit 0x801FD000
 
 # hello: the end-to-end test program (PS-X EXE at 0x80010000)
 $CC -o $O/bios.o psx/lib/bios.s

@@ -78,23 +78,65 @@ shell refuses a disc whose GetID says it failed the region (SCEx) check, and Get
 disc. The CD controller itself will still read it after the unlock commands `$50`–`$56`: they set
 `unlock_flags` bit 7, which makes ReadN and ReadS skip the check (`psx-cd-decomp`, `docs/region.md`).
 
-The loader (`psx/mon/discboot.c`, about 4 KB) does not fit in the kernel gap, so it is a separate blob: the
+The loader (`psx/mon/discboot.c`, about 4.7 KB) does not fit in the kernel gap, so it is a separate blob: the
 host streams `build/psx/discboot.bin` with the request, and the monitor copies it to `0x801F8000` and calls it
 with interrupts still off. It:
 
-1. sends Init, Setmode `$80`, then polls GetID until the drive has judged the disc. GetID is refused until
-   then, and so is ReadN.
-2. if the disc failed, walks `$50`–`$56` with `"of America"`, then `"(Europe)"`, then `"Inc."` as the fifth
+1. sends GetStat until the shell-open latch (stat bit 4) clears, then Init, then polls GetID until the drive
+   has judged the disc (up to about 20 s). GetID and ReadN are refused until then: on a SCPH-5501 the
+   verdict comes about 5 s after a console reset.
+2. sends Setmode `$A0` (double speed, whole sectors) only after that verdict. Init sets the mode to `$20`
+   when it completes, which on a real drive is after the spin-up, seconds after its INT3: a Setmode sent
+   straight after Init is undone.
+3. if the disc failed, walks `$50`–`$56` with `"of America"`, then `"(Europe)"`, then `"Inc."` as the fifth
    fragment, until a ReadN of sector 16 works. Every unlock step replies INT5 whether it worked or not, so the
    read is the only test. A licensed disc skips this.
-3. reads SYSTEM.CNF from the root (defaults `PSX.EXE;1`, TCB 4, EVENT 16, STACK `801FFF00` without one), and
+4. reads SYSTEM.CNF from the root (defaults `PSX.EXE;1`, TCB 4, EVENT 16, STACK `801FFF00` without one), and
    calls `SetConf` (A(9Ch)) as `boot_system` does.
-4. loads the BOOT EXE: header check, text by DMA in whole sectors, bss zeroed. It then starts with sp = STACK,
-   as the BIOS does (it ignores the header's stack fields).
+5. loads the BOOT EXE: header check, text, bss zeroed. It then starts with sp = STACK, as the BIOS does (it
+   ignores the header's stack fields).
 
-Limits: root directory only; the EXE, text and bss, must end below `0x801F8000` (the loader, then its sector buffer at
-`0x801FD000`). The unlock lasts until Reset `$1C`, a decoder reset or power-off; Init does not clear it. It is
-traced in the SCPH-5501's CD firmware (`sc430930`); SCPH-7500 and later reworked the check and are unverified.
+Every read takes whole sectors (0x924 bytes) by DMA into a buffer at `0x801FD800`, checks the header's
+address and copies out the 2,048 data bytes. After a Pause a real drive can still hand over a sector from
+the last read, and those are dropped. Before each DMA it sets the CD-ROM delay (`0x1F801018 = 0x20943`) and
+COM_DELAY (`0x1F801020 = 0x132C`) to the kernel's values; with the boot-time values the data FIFO dropped or
+repeated bytes. A read that gets INT2 and no data, which a real drive sometimes does, is tried again (3 times).
+Redux shows none of this: the loader worked there before any of these fixes.
+
+Limits: root directory only; the EXE, text and bss, must end below `0x801F8000` (the loader, then its sector
+buffers at `0x801FD000`). The unlock lasts until Reset `$1C`, a decoder reset or power-off; Init does not
+clear it. It is traced in the SCPH-5501's CD firmware (`sc430930`); SCPH-7500 and later reworked the check
+and are unverified.
+
+**On hardware (SCPH-5501, 2026-12-24):** boots Castlevania: SotN and the Cirno disc from CD-R. That console
+has a modchip, so GetID passed and only the licensed path ran. **The unlock walk has not run on hardware
+yet**: that needs a stock console.
+
+**Logging:** `build/psx/discboot_log.bin` is the same loader built with `-DDISCBOOT_LOG`. It writes every
+CD command and its first reply, GetID's verdict, each unlock attempt and each sector read to the board's
+EVENT register, one word each. `PSX.disc_boot(log=True)` runs it and `PSX.discboot_log()` decodes it;
+`psx_disc_boot(log=True)` returns the log too, also when the boot fails. From the Cirno disc on the
+SCPH-5501:
+
+```
+GetStat  -> INT3 stat 12             shell-open latch set
+GetStat  -> INT3 stat 02             cleared
+Init     -> INT3 stat 02
+GetID    -> INT5 stat 03 err 80  (x137)   not judged yet (about 5 s)
+GetID    -> INT3 stat 02
+  GetID verdict: INT2 (8 bytes) 02 00 20 00 b'SCEA'
+Setmode  -> INT3 stat 02
+read at 00:02:16
+Setloc   -> INT3 stat 02
+ReadN    -> INT3 stat 02
+Pause    -> INT3 stat 22
+  read ok
+...
+loader returned ok
+```
+
+On a stock drive the verdict is INT5, and `--- unlock attempt 1: 'of America' ---` and its `$50`–`$56`
+commands follow, then the read that tells whether it worked.
 
 Host: `PSX.disc_boot()` in `tools/psxpipe/host.py`; MCP tool `psx_disc_boot`. To try it without hardware, start the shim with a disc in the drive:
 `psx_emulator('start', disc='build/disc/perfect.cue')`. Redux's GetID calls every disc licensed, so this only
