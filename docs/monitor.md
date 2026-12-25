@@ -49,7 +49,12 @@ worked, 8 disc boot: boot file not in the root directory.
 
 EXEC runs only from the idle monitor: the host resets first, so every run starts from a clean kernel. Large
 streams (EXEs bigger than the board's page store) work: the monitor keeps re-requesting a page until it is
-mapped, and the host stages pages ahead as it sees the requests (`EVENT` PAGE/PAGE MISS).
+mapped, and the host stages pages ahead as it sees the requests (`EVENT` PAGE/PAGE MISS). One feeder thread
+serves the newest request and fills every free slot of the page store ahead of it.
+
+On the RP2040 board (16 pages, 64 KB) `menu.exe`, 150 KB, streams in 0.20 s (764 KB/s, 5 page misses);
+one 4 KB page upload takes 6.7 ms and a request/reply round trip 0.24 ms (2026-12-24). The emulator never
+shows the page store running dry: its shim reports 96 pages and answers at once.
 
 ## Host side
 

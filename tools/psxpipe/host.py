@@ -84,6 +84,10 @@ class Psx:
         self._tag = 0
         self._streams = {}              # first page id -> data, staged on demand
         self._staged = set()
+        self._feed_lock = threading.Lock()      # one _feed at a time
+        self._feed_cv = threading.Condition()
+        self._feed_req = None           # the newest page request not yet fed
+        self._feeder = None
         self.capacity = 96
         self.board = None
         self.started = False            # a program has been started since the last reset
@@ -121,7 +125,7 @@ class Psx:
                 if reg == 0x0F04:
                     self._rx_tail = val
                 elif reg in (0x0F00, 0x80000F00):           # page request/miss: keep the stream ahead
-                    threading.Thread(target=self._feed, args=(val,), daemon=True).start()
+                    self._request_feed(val)
             elif op == 0x85:                                # CAPTURE_DATA: u32 offset, samples
                 off = struct.unpack_from("<I", body)[0]
                 self._capture[off] = body[4:]
@@ -176,19 +180,43 @@ class Psx:
             self.link.request(0x04, struct.pack(f"<{len(ids[i:i + 256])}I", *ids[i:i + 256]))
         self._staged.difference_update(ids)
 
+    def _request_feed(self, pid):
+        """A page request or miss came in (link reader thread): hand it to the one feeder thread. The monitor
+        repeats a miss every ~19 ms; only the newest request matters, so a burst costs one _feed."""
+        with self._feed_cv:
+            self._feed_req = pid
+            self._feed_cv.notify()
+            if self._feeder is None:
+                self._feeder = threading.Thread(target=self._feeder_loop, daemon=True)
+                self._feeder.start()
+
+    def _feeder_loop(self):
+        while True:
+            with self._feed_cv:
+                while self._feed_req is None:
+                    self._feed_cv.wait()
+                pid, self._feed_req = self._feed_req, None
+            try:
+                self._feed(pid)
+            except (PsxError, LinkError, OSError):
+                pass
+
     def _feed(self, pid):
-        """A page was requested: stage it and the next ones, drop the ones behind it."""
-        for first, data in list(self._streams.items()):
-            npages = (len(data) + PAGE - 1) // PAGE
-            if first <= pid < first + npages:
-                self._drop([p for p in range(first, pid - 1)])
-                window = max(4, self.capacity // 2 - 4)
-                for p in range(pid, min(first + npages, pid + window)):
-                    try:
-                        self._put_page(p, data[(p - first) * PAGE:(p - first + 1) * PAGE])
-                    except (PsxError, LinkError):
-                        break
-                return
+        """A page was requested: stage it and as many after it as the board has room for; drop the pages
+        behind it (pid - 1 stays, in case the monitor asks for it again)."""
+        with self._feed_lock:
+            for first, data in list(self._streams.items()):
+                npages = (len(data) + PAGE - 1) // PAGE
+                if first <= pid < first + npages:
+                    self._drop([p for p in range(first, pid - 1)])
+                    others = sum(1 for p in self._staged if not first <= p < first + npages)
+                    window = max(1, self.capacity - others - 1)
+                    for p in range(pid, min(first + npages, pid + window)):
+                        try:
+                            self._put_page(p, data[(p - first) * PAGE:(p - first + 1) * PAGE])
+                        except (PsxError, LinkError):
+                            break
+                    return
 
     def stream(self, first, data):
         """Make `data` available as pages first, first+1, ...: staged now as far as room allows, the rest on demand."""

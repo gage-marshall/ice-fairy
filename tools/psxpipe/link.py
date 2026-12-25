@@ -41,7 +41,7 @@ class Link:
             if rest in ("", "auto"):
                 rest = find_board()
             self._ser = serial.Serial(rest, 115200, timeout=0.05)
-            self._read = lambda: self._ser.read(65536)
+            self._read = self._serial_read
             self._write = self._ser.write
             self._close = self._ser.close
         else:
@@ -55,6 +55,14 @@ class Link:
         self.alive = True
         self._thread = threading.Thread(target=self._reader, daemon=True)
         self._thread.start()
+
+    def _serial_read(self):
+        """Whatever has arrived, as soon as anything has. read(n) waits for all n bytes or the timeout, so
+        read(65536) held every reply for the full 50 ms: a request/reply round trip cost 53 ms, and a 4 KB
+        page upload ran at 74 KB/s. The timeout only bounds the wait for the first byte (so close() is noticed)."""
+        data = self._ser.read(1)
+        n = self._ser.in_waiting
+        return data + self._ser.read(n) if n else data
 
     def close(self):
         self.alive = False
