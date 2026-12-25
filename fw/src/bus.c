@@ -24,9 +24,14 @@
 #define WR_RING_WORDS 4096u                     /* 16 KB: ~1 ms of back-to-back bus writes */
 #define WR_RING_BITS 14
 #else
-#define WR_RING_WORDS 16384u                    /* 64 KB: ~4 ms of back-to-back bus writes */
-#define WR_RING_BITS 16
+#define WR_RING_WORDS 8192u                     /* 32 KB: ~2 ms of back-to-back bus writes */
+#define WR_RING_BITS 15
 #endif
+/* The DMA's ring size is a 4-bit field: 2^15 bytes is the most it wraps, and channel_config_set_ring does
+   not mask, so 16 (a 64 KB ring, as the RP2350 once had) became "no wrap" (and set RING_SEL): after 16384
+   bus writes the DMA ran off the ring through RAM and the firmware hung. */
+_Static_assert(WR_RING_BITS <= 15, "the DMA cannot wrap a ring larger than 32 KB");
+_Static_assert(WR_RING_WORDS * 4 == 1u << WR_RING_BITS, "the ring's size and its wrap bits disagree");
 
 static uint32_t table[WIN_SIZE];                /* address field -> GPIO word (data pins only) */
 static uint16_t field_of_off[WIN_SIZE];         /* window offset -> address field */
