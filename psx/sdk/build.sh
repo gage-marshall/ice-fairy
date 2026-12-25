@@ -1,7 +1,7 @@
 # Building the SDK and apps: shell functions, sourced by psx/build.sh and tools/psxapp.py.
 # Run from the repository root. NEWSCC=<prefix> overrides the compiler location.
 #
-#   sdk_build         build/psx/libpsx.a (+ sdk/crt0.o): gpu pad spu cd gte mat sys and the BIOS calls
+#   sdk_build         build/psx/libpsx.a (+ sdk/crt0.o): gpu pad spu cd gte mat sys host and the BIOS calls
 #   app_build NAME    psx/apps/NAME/*.c *.s -> build/psx/NAME.exe; its assets.py, if any, writes
 #                     build/psx/gen/NAME/assets.h first
 N=${NEWSCC:-$HOME/scph5501/build/newscc}
@@ -23,12 +23,13 @@ print('};')" > $O/gen/sin1k.h
     $CC -o $O/sdk/crt0.o psx/lib/crt0.s
     $CC -o $O/sdk/bios.o psx/lib/bios.s
     $CC -o $O/sdk/gte.o $SDK/gte.s
-    for f in gpu pad spu cd mat sys; do
+    $CC -o $O/sdk/hostcall.o $SDK/host.s
+    for f in gpu pad spu cd mat sys host; do
         $CC -O2 -I$SDK -I$O/gen -o $O/sdk/$f.o $SDK/$f.c
     done
     rm -f $O/libpsx.a
     $N/usr/bin/ar2.11 crs $O/libpsx.a $O/sdk/gpu.o $O/sdk/pad.o $O/sdk/spu.o $O/sdk/cd.o $O/sdk/mat.o \
-        $O/sdk/sys.o $O/sdk/gte.o $O/sdk/bios.o
+        $O/sdk/sys.o $O/sdk/host.o $O/sdk/hostcall.o $O/sdk/gte.o $O/sdk/bios.o
 }
 
 app_build() {

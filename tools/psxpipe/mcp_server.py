@@ -135,12 +135,16 @@ def psx_reset() -> str:
 
 
 @tool
-def psx_run(exe: str, settle_seconds: float = 2.0) -> str:
-    """Reset into a fresh monitor, load a PS-X EXE and start it. Returns the console output after settle_seconds, and the stop report if it crashed or hit a break.
+def psx_run(exe: str, settle_seconds: float = 2.0, files: str = "") -> str:
+    """Reset into a fresh monitor, load a PS-X EXE and start it. Returns the console output after settle_seconds, and the stop report if it crashed or hit a break. While this server stays connected it serves the program's host-file calls (psx/sdk/host.h).
 
-    exe: path to a PS-X EXE (relative to the repo, e.g. build/psx/hello.exe)."""
+    exe: path to a PS-X EXE (relative to the repo, e.g. build/psx/hello.exe).
+    files: the directory those calls see (default build/hostfs/NAME, NAME being the EXE's name)."""
     p = psx()
     path = exe if os.path.isabs(exe) else os.path.join(ROOT, exe)
+    name = os.path.splitext(os.path.basename(path))[0]
+    root = files or os.path.join(ROOT, "build", "hostfs", name)
+    p.serve_files(root if os.path.isabs(root) else os.path.join(ROOT, root))
     p.stops.clear()
     pc = p.run_exe(path, settle=0)
     stop = p.wait_stop(settle_seconds)

@@ -7,6 +7,7 @@
  *   pad.h  controller and memory card
  *   cd.h   CD-ROM reads, ISO 9660 lookup, XA streaming
  *   sys.h  printf (to the host under the monitor), timing
+ *   host.h files on the host computer, while it serves them (a development harness)
  */
 #include "gpu.h"
 #include "gte.h"
@@ -14,3 +15,4 @@
 #include "pad.h"
 #include "cd.h"
 #include "sys.h"
+#include "host.h"

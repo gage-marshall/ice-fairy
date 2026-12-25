@@ -17,6 +17,10 @@ BUILD = os.path.join(ROOT, "build", "psx")
 PAGE = 4096
 PAYLOAD_PAGE0 = 0xB0070000      # stage 0 loads the monitor from here
 DATA_PAGE0 = 0x10000000         # bulk streams (EXEs, pokes) start here
+HOSTCALL = 0x03F0000D           # break 1008: an SDK host call (psx/sdk/host.s)
+HOST_PAGE = 0x48430000          # staged while files are served: the SDK maps it to see that (psx/sdk/host.c)
+HOST_DATA0 = 0x48440000         # pages for host-call reads too big for one poke
+HC_OPEN, HC_CLOSE, HC_READ, HC_WRITE, HC_SEEK = 1, 2, 3, 4, 5
 RING = 1024
 
 # L3 / monitor message types (psx/mon/mon.h)
@@ -93,6 +97,15 @@ class Psx:
         self.started = False            # a program has been started since the last reset
         self._capture = {}
         self.overflows = 0
+        self._send_lock = threading.Lock()
+        self.host_root = None           # host files: the directory served (serve_files)
+        self._hc_q = []                 # host-call STOPs waiting for the worker
+        self._hc_thread = None
+        self._hc_files = {}             # fd -> open file
+        self._hc_pcs = set()            # pcs seen to hold the host-call break
+        self._hc_lock = threading.Lock()    # a host call's result and continue vs. a halt
+        self._halt_tag = 0              # a HALT in flight: a host call answers it instead of continuing
+        self.hostcalls = {"calls": 0, "seconds": 0.0, "read": 0, "written": 0, "errors": 0}
 
     # ---------------------------------------------------------------------------------- link
 
@@ -104,9 +117,15 @@ class Psx:
         self.capacity = pages
         self.board = {"firmware": fw, "protocol": proto, "pages": pages, "emulator": bool(flags & 1),
                       "chip": "emulator" if flags & 1 else "RP2040" if flags & 2 else "RP2350"}
+        self.link.request(0x04, struct.pack("<I", HOST_PAGE))      # a marker left by a host that went away
 
     def close(self):
         if self.link:
+            if self.host_root:
+                try:
+                    self.stop_serving()
+                except (PsxError, LinkError, OSError):
+                    pass
             self.link.close()
         self.link = None
 
@@ -150,6 +169,12 @@ class Psx:
             elif typ == MON_STOP:
                 vals = struct.unpack("<" + "I" * (len(payload) // 4), payload)
                 stop = Stop(vals[0], vals[1:])
+                if vals[0] == 2 and self.host_root:
+                    self._hc_q.append((stop, tag, payload))     # maybe a host call: the worker decides
+                    if self._hc_thread is None:
+                        self._hc_thread = threading.Thread(target=self._hc_loop, daemon=True)
+                        self._hc_thread.start()
+                    continue
                 self.last_stop = stop
                 self.stops.append(stop)
             self._msgs.append((typ, tag, payload))
@@ -224,23 +249,25 @@ class Psx:
         self._feed(first)
 
     def end_stream(self, first):
-        data = self._streams.pop(first, b"")
-        self._drop(list(range(first, first + (len(data) + PAGE - 1) // PAGE)))
+        with self._feed_lock:                       # else a late page request could re-stage it, stale
+            data = self._streams.pop(first, b"")
+            self._drop(list(range(first, first + (len(data) + PAGE - 1) // PAGE)))
 
     # ---------------------------------------------------------------------------------- L3
 
     def send(self, typ, payload=b""):
-        self._tag = self._tag % 0xFFFF + 1
-        tag = self._tag
-        msg = struct.pack("<HHI", typ, tag, len(payload)) + payload
-        msg += b"\0" * (-len(msg) % 4)
-        if len(msg) > RING:
-            raise PsxError("message too large for the RX ring")
-        if not self.wait(lambda: RING - (self._rx_head - self._rx_tail) >= len(msg), 5):
-            raise PsxError("the PSX is not draining the RX ring (monitor not running, or the program masked it)")
-        self.link.request(0x05, msg)
-        self._rx_head += len(msg)
-        return tag
+        with self._send_lock:                       # the host-call worker sends too
+            self._tag = self._tag % 0xFFFF + 1
+            tag = self._tag
+            msg = struct.pack("<HHI", typ, tag, len(payload)) + payload
+            msg += b"\0" * (-len(msg) % 4)
+            if len(msg) > RING:
+                raise PsxError("message too large for the RX ring")
+            if not self.wait(lambda: RING - (self._rx_head - self._rx_tail) >= len(msg), 5):
+                raise PsxError("the PSX is not draining the RX ring (monitor not running, or the program masked it)")
+            self.link.request(0x05, msg)
+            self._rx_head += len(msg)
+            return tag
 
     def take(self, pred, timeout, what="a reply from the monitor"):
         """Remove and return the first L3 message matching pred, waiting up to timeout."""
@@ -286,6 +313,7 @@ class Psx:
             self._rx_head = self._rx_tail = 0
         self.link.request(0x06, struct.pack("<H", 50))
         self.started = False
+        self._hc_reset()
         if wait_monitor and not self.wait(lambda: self.monitor is not None, timeout):
             stage = [EV_STAGE0[v] for r, v, t in self.events[-8:] if r == 0x0F10 and v in EV_STAGE0]
             raise PsxError("the monitor did not come up after reset"
@@ -324,6 +352,132 @@ class Psx:
                 return self.load_monitor()
             return self.reset()
         return self.monitor
+
+    # ---------------------------------------------------------------------------------- host files
+
+    def serve_files(self, root):
+        """Serve host calls (psx/sdk/host.h) from directory `root`, created if missing: stage the marker page
+        the SDK looks for. Calls are served by a worker thread for as long as this object stays connected."""
+        self.connect()
+        os.makedirs(root, exist_ok=True)
+        self.host_root = os.path.abspath(root)
+        self.link.request(0x03, struct.pack("<I", HOST_PAGE) + struct.pack("<II", 0x54534F48, 1).ljust(PAGE, b"\0"))
+        self._staged.add(HOST_PAGE)                 # it takes a slot: the stream feeder counts it
+
+    def stop_serving(self):
+        self.link.request(0x04, struct.pack("<I", HOST_PAGE))
+        self._staged.discard(HOST_PAGE)
+        self.host_root = None
+        self._hc_reset()
+
+    def _hc_reset(self):
+        for f in self._hc_files.values():
+            f.close()
+        self._hc_files.clear()
+        self._hc_pcs.clear()
+
+    def _hc_loop(self):
+        while True:
+            with self._cv:
+                while not self._hc_q:
+                    self._cv.wait()
+                stop, tag, payload = self._hc_q.pop(0)
+            try:
+                handled = self._hostcall(stop, payload)
+            except (PsxError, LinkError, OSError):
+                handled = False
+            if not handled:                         # a real break (or the host call failed): report it
+                self._publish_stop(stop, tag, payload)
+
+    def _publish_stop(self, stop, tag, payload):
+        with self._cv:
+            self.last_stop = stop
+            self.stops.append(stop)
+            if tag:                                 # the answer to a HALT
+                self._msgs.append((MON_STOP, tag, payload))
+            self._cv.notify_all()
+
+    def _hostcall(self, stop, payload):
+        r = stop.regs
+        pc = r["epc"]
+        if r["cause"] >> 31:
+            return False
+        if pc not in self._hc_pcs:
+            if struct.unpack("<I", self.peek(pc, 4))[0] != HOSTCALL:
+                return False
+            self._hc_pcs.add(pc)
+        t0 = time.time()
+        try:
+            v = self._hc_serve(r["a0"], r["a1"], r["a2"], r["a3"])
+        except OSError:
+            v = -1
+        if v < 0:
+            self.hostcalls["errors"] += 1
+        with self._hc_lock:
+            if self._halt_tag:                      # halted meanwhile: stay stopped, after the call, as its answer
+                self.call(MON_SETREG, struct.pack("<II", REG_NAMES.index("v0"), v & 0xFFFFFFFF))
+                self._publish_stop(stop, self._halt_tag, payload)
+            else:
+                tags = (self.send(MON_SETREG, struct.pack("<II", REG_NAMES.index("v0"), v & 0xFFFFFFFF)),
+                        self.send(MON_CONT))        # back to back: the monitor takes both in one pass
+                for tag in tags:
+                    self.take(lambda m: m[1] == tag and m[0] == MON_ACK, 5)
+        self.hostcalls["calls"] += 1
+        self.hostcalls["seconds"] += time.time() - t0
+        return True
+
+    def _hc_path(self, addr):
+        name = self.peek(addr, 128).split(b"\0")[0].decode("ascii", "replace")
+        parts = name.split("/")
+        if not name or name.startswith("/") or any(p in ("", ".", "..") or "\\" in p for p in parts):
+            return None
+        return os.path.join(self.host_root, *parts)
+
+    def _hc_serve(self, op, a, b, c):
+        sign = lambda v: v - (1 << 32) if v & 0x80000000 else v
+        if op == HC_OPEN:
+            path = self._hc_path(a)
+            if path is None or b > 3:
+                return -1
+            if b != 0:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+            if b == 3 and not os.path.exists(path):
+                open(path, "wb").close()
+            f = open(path, ("rb", "wb", "ab", "r+b")[b])
+            fd = next(i for i in range(1, 1 << 16) if i not in self._hc_files)
+            self._hc_files[fd] = f
+            return fd
+        f = self._hc_files.get(a)
+        if f is None:
+            return -1
+        if op == HC_CLOSE:
+            self._hc_files.pop(a).close()
+            return 0
+        if op == HC_READ:
+            data = f.read(max(0, sign(c)))
+            self._hc_poke(b, data)
+            self.hostcalls["read"] += len(data)
+            return len(data)
+        if op == HC_WRITE:
+            n = max(0, sign(c))
+            f.write(self.peek(b, n) if n else b"")
+            f.flush()
+            self.hostcalls["written"] += n
+            return n
+        if op == HC_SEEK:
+            return f.seek(sign(b), c if c in (0, 1, 2) else 0)
+        return -1
+
+    def _hc_poke(self, addr, data):
+        if len(data) <= 3000:                       # through the ring; pages cost ~8 ms however few bytes
+            if data:
+                self.poke(addr, data)
+            return
+        self.stream(HOST_DATA0, data)
+        try:
+            self.call(MON_POKE_PAGES, struct.pack("<III", addr, HOST_DATA0, len(data)), timeout=5 + len(data) / 100000)
+        finally:
+            self.end_stream(HOST_DATA0)
 
     # ---------------------------------------------------------------------------------- monitor operations
 
@@ -425,7 +579,15 @@ class Psx:
 
     def halt(self, timeout=3.0):
         self.stops.clear()
-        typ, body = self.call(MON_HALT, expect=MON_STOP, timeout=timeout)
+        with self._hc_lock:                         # not between a host call's result and its continue
+            tag = self.send(MON_HALT)
+            self._halt_tag = tag
+        try:
+            t, _, body = self.take(lambda m: m[1] == tag and m[0] in (MON_STOP, MON_ACK), timeout)
+        finally:
+            self._halt_tag = 0
+        if t == MON_ACK and struct.unpack("<I", body[:4])[0]:
+            raise PsxError(ACK_ERRORS.get(struct.unpack("<I", body[:4])[0], "halt refused"))
         return self.last_stop
 
     def cont(self):

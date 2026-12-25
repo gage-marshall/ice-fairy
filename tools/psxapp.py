@@ -6,6 +6,10 @@
   psxapp.py run NAME [options]    build, stream it to the console through the board, show its printf
       --seconds S                 how long to show its output (default 3)
       --shot FILE.png             then halt it, save the screen, and let it carry on
+      --serve                     stay attached until Ctrl-C: keep showing its output and serving its files
+      --root DIR                  the files it sees through psx/sdk/host.h (default build/hostfs/NAME)
+
+While attached, the app's host.h calls read and write files under its root; once this exits they return -1.
 
 The link is PSX_LINK (default serial:auto; tcp:localhost:6698 for the PCSX-Redux shim). The psx MCP server
 holds the board's serial port once it has been used: run apps through psx_run then, or reconnect it after.
@@ -143,23 +147,31 @@ def cmd_new(name):
     print(f"psx/apps/{name}/main.c: the template. Run it: tools/psxapp.py run {name}")
 
 
-def cmd_run(name, seconds, shot):
+def cmd_run(name, seconds, shot, serve=False, root=None):
     exe = sh_build(name)
     from psxpipe.host import Psx
     p = Psx(os.environ.get("PSX_LINK", "serial:auto"))
     p.connect()
     try:
         p.load_monitor()
+        p.serve_files(root or os.path.join(ROOT, "build", "hostfs", name))
         t0 = time.time()
         p.run_exe(exe, settle=0.3)
-        print(f"{name}: streamed and started in {time.time() - t0:.2f} s")
-        end = time.time() + seconds
-        while time.time() < end:
-            time.sleep(0.25)
-            out = p.read_tty()
-            if out:
-                sys.stdout.write(out)
-                sys.stdout.flush()
+        print(f"{name}: streamed and started in {time.time() - t0:.2f} s; files from {p.host_root}")
+        end = time.time() + (1e9 if serve else seconds)
+        try:
+            while time.time() < end and not p.last_stop:
+                time.sleep(0.25)
+                out = p.read_tty()
+                if out:
+                    sys.stdout.write(out)
+                    sys.stdout.flush()
+        except KeyboardInterrupt:
+            pass
+        h = p.hostcalls
+        if h["calls"]:
+            print(f"host calls: {h['calls']} in {h['seconds']:.2f} s ({h['seconds'] / h['calls'] * 1000:.1f} ms each), "
+                  f"{h['read']} bytes read, {h['written']} written, {h['errors']} returned -1")
         if p.last_stop:
             print(p.last_stop.describe())
         elif shot:
@@ -184,7 +196,8 @@ def main():
     else:
         seconds = float(a[a.index("--seconds") + 1]) if "--seconds" in a else 3.0
         shot = a[a.index("--shot") + 1] if "--shot" in a else None
-        cmd_run(a[1], seconds, shot)
+        root = a[a.index("--root") + 1] if "--root" in a else None
+        cmd_run(a[1], seconds, shot, "--serve" in a, root)
 
 
 if __name__ == "__main__":

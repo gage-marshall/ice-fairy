@@ -9,6 +9,7 @@ program is on the TV about a second later, with its `printf` in your terminal.
 tools/psxapp.py new mygame          # psx/apps/mygame/main.c, from the template: a GTE-lit spinning cube
 tools/psxapp.py run mygame          # build the SDK and the app, stream it to the console, show its output
 tools/psxapp.py run mygame --shot build/screenshots/mygame.png    # ...then halt, screenshot, carry on
+tools/psxapp.py run mygame --serve  # stay attached until Ctrl-C: output, and its files (host.h) on the host
 ```
 
 - **Link:** `PSX_LINK` picks the console: `serial:auto` (default, the board) or `tcp:localhost:6698` (the
@@ -21,11 +22,12 @@ tools/psxapp.py run mygame --shot build/screenshots/mygame.png    # ...then halt
 
 | Path | What |
 |---|---|
-| `psx/sdk/` | the library: `psx.h` (include this), `gpu`, `gte`, `spu`, `pad`, `cd`, `mat`, `sys`, `build.sh` |
+| `psx/sdk/` | the library: `psx.h` (include this), `gpu`, `gte`, `spu`, `pad`, `cd`, `mat`, `sys`, `host`, `build.sh` |
 | `psx/apps/NAME/` | an app: every `.c` and `.s` in it, plus an optional `assets.py` |
 | `build/psx/libpsx.a` | the library (apps link only the objects they use) |
 | `build/psx/NAME.exe` | the app, a PS-X EXE at `0x80010000` |
 | `build/psx/gen/NAME/assets.h` | what `assets.py` wrote, if the app has one |
+| `build/hostfs/NAME/` | the app's files on the host (`host.h`), while `psxapp.py` or the MCP server serves them |
 
 `assets.py out.h` runs before the app is compiled. Use it to generate meshes, samples and tables as C
 arrays; `psx/apps/iceknot/assets.py` makes three torus-knot meshes, two synthesized instruments (encoded as
@@ -63,6 +65,35 @@ All of it is polled: no interrupts, no BIOS after start-up except `printf`.
 - **`cd.h`:** `cd_read`, `cd_find` (root directory), XA streaming (`cd_stream_start`, `cd_stream_poll`).
 - **`sys.h`:** `printf` (to the host's terminal under the monitor), `HBLANKS()` (15734 a second, for timing
   that does not follow the frame rate), `monitor_present`.
+- **`host.h`:** files on the host computer, a development harness like Sony's PCdrv. See below.
+
+## Host files
+
+While a program runs from the host, it can read and write files there: saves, logs, assets you are still
+changing. `host_open(name, mode)` (`HOST_READ`, `HOST_WRITE`, `HOST_APPEND`, `HOST_UPDATE`), `host_read`,
+`host_write`, `host_seek`, `host_close`, and `host_load`/`host_save` for a whole file. Names are relative,
+with `/`; they land under `build/hostfs/NAME/` (`psxapp.py run --root DIR`, or `psx_run`'s `files`, to change
+it). `psx/apps/hostfiles` exercises every call and times it.
+
+- **How:** each call is a `break 1008` (`psx/sdk/host.s`). The monitor stops the program and reports it; the
+  host sees that instruction at the stop's pc, serves the call through the monitor (peek, poke, pages), puts
+  the result in `v0` and continues. No monitor or firmware support beyond what debugging already uses.
+- **Without a host** (booted from a disc, or `psxapp.py` has exited) every call returns -1 at once: the host
+  stages a marker page while it serves, and each call maps it first (under 50 µs). So a program can fall
+  back to the disc or a memory card for the same data. Keep the host attached (`--serve`) to keep saving.
+- **Cost on the SCPH-5501 board** (the program is stopped meanwhile, so make few, large calls):
+
+  | Call | Time |
+  |---|---|
+  | 4-byte write | 1 ms |
+  | open, 23-byte read, close | 4 ms |
+  | 2 KB read | 8 ms |
+  | 48 KB load / save | 120 / 95 ms (400 / 500 KB/s) |
+
+  Up to 3 KB is poked through the RX ring; more goes through pages, which cost about 8 ms however little
+  they carry (a page crosses USB as a full 4 KB).
+- **Halting is safe:** a halt that arrives during a call leaves the program stopped just after it, with the
+  result in place; continuing carries on normally.
 
 ## Debugging
 
@@ -87,4 +118,7 @@ All of it is polled: no interrupts, no BIOS after start-up except `printf`.
 
 - `psx/apps/hello_cube`: the template, about 100 lines.
 - `psx/apps/iceknot`: Ice Knot, 768-vertex morphing torus knots at 60 fps, with music and reverb.
+- `psx/apps/frostdelve`: Frostdelve, a voxel mining game at 30 fps; keeps its world on the host (seed and
+  an edit log) when run with `--serve`.
+- `psx/apps/hostfiles`: every `host.h` call, with timings.
 - `psx/menu`: Cirno's Perfect Boot Disc, the SDK's first user: CD streaming, memory cards, a game.

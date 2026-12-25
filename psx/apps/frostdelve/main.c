@@ -14,6 +14,11 @@
  *     an ordering table and drawn by DMA, pipelined with the next frame's work. Faces crossing the
  *     camera plane are cut into 4 x 4 pieces.
  *
+ * Run from the host (psxapp.py run frostdelve --serve), the world is kept on it (psx/sdk/host.h) as a seed
+ * and an edit log, the format a memory card will take: last-world holds the seed, world-SEED.edits every
+ * block mined or placed (4 bytes each, appended as it happens), world-SEED.player where you stood. Starting
+ * again loads the seed, generates it, replays the edits. Without a host the game is the same, unsaved.
+ *
  * Pad (digital is fine): up/down walk, left/right turn, L1/R1 strafe, L2/R2 look up/down, SQUARE jump,
  * X mine, O place, TRIANGLE next block, SELECT new world, START hide the HUD.
  */
@@ -920,6 +925,80 @@ static char *cat(char *d, char *s)
     return d;
 }
 
+/* --------------------------------------------------------------------------- kept on the host */
+
+static int edit_fd = -1;                    /* world-SEED.edits, open to append while a host serves */
+static u32 ebuf[256];
+static int saved_pos[5];
+
+static char *save_name(char *d, char *ext)
+{
+    return cat(cat(num(cat(d, "world-"), (int)seed), "."), ext);
+}
+
+/* An edit: x | z << 6 | y << 12 | block << 17. */
+static void record_edit(int x, int y, int z, int b)
+{
+    u32 e = x | z << 6 | y << 12 | (u32)b << 17;
+
+    if (edit_fd >= 0 && host_write(edit_fd, &e, 4) != 4) {
+        host_close(edit_fd);
+        edit_fd = -1;                           /* the host went away: carry on unsaved */
+    }
+}
+
+static int replay_edits(void)               /* onto the generated world, before meshing */
+{
+    char name[32];
+    int fd, n, i, count = 0;
+    u32 e;
+
+    save_name(name, "edits");
+    fd = host_open(name, HOST_READ);
+    if (fd < 0)
+        return 0;
+    while ((n = host_read(fd, ebuf, sizeof ebuf)) > 0) {
+        for (i = 0; i < n / 4; i++) {
+            e = ebuf[i];
+            if ((e >> 17) < NBLOCK)
+                world[e >> 12 & 31][e >> 6 & 63][e & 63] = e >> 17;
+        }
+        count += n / 4;
+    }
+    host_close(fd);
+    return count;
+}
+
+static void save_player(void)               /* every few seconds, if moved */
+{
+    char name[32];
+    int pos[5];
+
+    pos[0] = px; pos[1] = py; pos[2] = pz; pos[3] = yaw; pos[4] = pitch;
+    if (edit_fd < 0 || (pos[0] == saved_pos[0] && pos[1] == saved_pos[1] && pos[2] == saved_pos[2] &&
+                        pos[3] == saved_pos[3] && pos[4] == saved_pos[4]))
+        return;
+    save_name(name, "player");
+    if (host_save(name, pos, sizeof pos) != sizeof pos)
+        return;
+    saved_pos[0] = pos[0]; saved_pos[1] = pos[1]; saved_pos[2] = pos[2]; saved_pos[3] = pos[3];
+    saved_pos[4] = pos[4];
+}
+
+static void load_player(void)
+{
+    char name[32];
+    int pos[5];
+
+    save_name(name, "player");
+    if (host_load(name, pos, sizeof pos) != sizeof pos)
+        return;
+    if (pos[0] < BS || pos[0] >= (WX - 1) * BS || pos[2] < BS || pos[2] >= (WZ - 1) * BS || pos[1] < 0 ||
+        pos[1] >= WY * BS || box_hits(pos[0], pos[1], pos[2]))
+        return;                                 /* off the map or inside a block now: the spawn point */
+    px = pos[0]; py = pos[1]; pz = pos[2]; yaw = pos[3] & 1023; pitch = pos[4];
+}
+
 static void splash(char *what)
 {
     frame_begin(RGB(4, 6, 16));
@@ -932,17 +1011,29 @@ static void splash(char *what)
 static void new_world(u32 s)
 {
     u32 t0, t1;
+    char name[32];
+    int edits;
 
+    if (edit_fd >= 0)
+        host_close(edit_fd);
     seed = s;
     max_faces = 0;
     splash("CARVING THE WORLD");
     t0 = HBLANKS();
     generate();
     t1 = HBLANKS();
+    edits = replay_edits();
     mesh_all();
     spawn();
     yaw = 128;
     pitch = -40;
+    load_player();
+    saved_pos[0] = px; saved_pos[1] = py; saved_pos[2] = pz; saved_pos[3] = yaw; saved_pos[4] = pitch;
+    host_save("last-world", &seed, 4);
+    save_name(name, "edits");
+    edit_fd = host_open(name, HOST_APPEND);
+    if (edit_fd >= 0)
+        printf("Frostdelve: world %d kept on the host: %d edits replayed\n", (int)seed, edits);
     player();
     setup_camera();
     refresh(-1);
@@ -968,7 +1059,9 @@ int main(void)
     for (i = 0; i < 512; i++)
         fog[i] = i * 8 < FOG0 ? 256 : i * 8 > FOG1 ? 0 : (FOG1 - i * 8) * 256 / (FOG1 - FOG0);
     make_colours();
-    new_world(1225);
+    if (host_load("last-world", &seed, 4) != 4)
+        seed = 1225;
+    new_world(seed);
 
     for (;;) {
         pad_poll();
@@ -983,14 +1076,18 @@ int main(void)
             sel = (sel + 1) % NPLACE;
         player();
         hit = aim(&hx, &hy, &hz, &ex, &ey, &ez);
-        if (hit && pad_pressed & PAD_CROSS && world[hy][hz][hx] != BEDROCK)
+        if (hit && pad_pressed & PAD_CROSS && world[hy][hz][hx] != BEDROCK) {
             set_block(hx, hy, hz, AIR);
+            record_edit(hx, hy, hz, AIR);
+        }
         if (hit && pad_pressed & PAD_CIRCLE && ey >= 0 && ey < WY && ex >= 0 && ex < WX && ez >= 0 && ez < WZ) {
             world[ey][ez][ex] = placeable[sel];
             if (box_hits(px, py, pz))
                 world[ey][ez][ex] = AIR;            /* not inside the player */
-            else
+            else {
                 set_block(ex, ey, ez, placeable[sel]);
+                record_edit(ex, ey, ez, placeable[sel]);
+            }
             hit = aim(&hx, &hy, &hz, &ex, &ey, &ez);
         }
 
@@ -1025,7 +1122,9 @@ int main(void)
             rect(0, SCREEN_H - 36, SCREEN_W, 36, RGB(0, 0, 0), BLEND_HALF);
             text_outline(8, 6, "FROSTDELVE", 1, RGB(255, 255, 255), RGB(150, 210, 255), RGB(10, 20, 60), 0, 0);
             s = cat(line, "SEED ");
-            num(s, (int)seed);
+            s = num(s, (int)seed);
+            if (edit_fd >= 0)
+                cat(s, "  KEPT ON THE HOST");
             text(8, 20, line, 1, RGB(160, 180, 210), RGB(110, 130, 170), BLEND_NONE);
             s = cat(line, "UNITS ");
             s = num(s, n_drawn_units);
@@ -1054,6 +1153,8 @@ int main(void)
             cat(s, " FPS");
             text(8, SCREEN_H - 18, line, 1, RGB(150, 170, 200), RGB(100, 120, 160), BLEND_NONE);
         }
+        if (frame_count % 150 == 0)
+            save_player();
         work = ((HBLANKS() - t0) & 0xFFFF) - (int)((t1 - t0) & 0xFFFF);   /* all but the refresh */
         frame_end();
     }
