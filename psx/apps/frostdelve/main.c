@@ -1,9 +1,19 @@
 /*
  * Frostdelve: a voxel mining game under a polar night (tools/psxapp.py run frostdelve).
  *
- * The world (64 x 64 blocks, 32 deep) is generated from a seed: rolling snow fields, frozen ponds, caves,
- * coal, gold and frost crystals, meshed in units of 8 x 8 x 8 blocks: each keeps its exposed faces,
- * sorted by direction, and re-meshes when a block in it changes.
+ * The world is endless and 32 deep, generated from a seed: rolling snow fields, frozen ponds, caves, coal,
+ * gold and frost crystals. Around the eye, a window of 8 x 8 chunks (8 x 8 columns each, 64 x 64 blocks)
+ * is kept in a ring: a chunk's slot is its position mod 8, so as the window follows you, the chunks
+ * leaving it give their slots to the ones arriving. Background jobs generate those (a slice at a time)
+ * and mesh them, nearest first, in what time each frame leaves over. Corners are relative to the
+ * window's corner (a floating origin), so they always fit the GTE's 16 bits; when the window moves, the
+ * cached corners move with it.
+ *   - Chunks are meshed in units of 8 x 8 x 8 blocks: each keeps its exposed faces, sorted by direction,
+ *     and re-meshes when a block in it changes. A chunk not loaded counts as solid, so the window's edge
+ *     shows no walls; a neighbour that arrives later re-meshes it in the background. A job starts only
+ *     if it should fit the frame (by what that kind took lately): generating two rows of a chunk takes
+ *     up to 155 scanlines, meshing a unit 128. Walking flat out, the jobs keep up at 30 fps.
+ *   - Edits are kept for 8,192 blocks, within 32,767 blocks of the spawn point.
  *   - Each unit also keeps the faces that face the camera, with their corners.
  *     Which faces those are depends only on the camera's block clamped to the unit's span, so moving
  *     re-picks just the units it moved within: a job queue does those, nearest first, within a
@@ -19,9 +29,10 @@
  *     camera plane are cut into 4 x 4 pieces.
  *
  * Run from the host (psxapp.py run frostdelve --serve), the world is kept on it (psx/sdk/host.h) as a seed
- * and an edit log, the format a memory card will take: last-world holds the seed, world-SEED.edits every
- * block mined or placed (4 bytes each, appended as it happens), world-SEED.player where you stood. Starting
- * again loads the seed, generates it, replays the edits. Without a host the game is the same, unsaved.
+ * and an edit log, the format a memory card will take: last-world holds the seed, world-SEED.blocks every
+ * block mined or placed (8 bytes each, appended as it happens), world-SEED.player where you stood. The
+ * edits stay in memory too, so a chunk generated again gets them. Without a host the game is the same,
+ * unsaved. (world-SEED.edits, the 64 x 64 world's log, is converted the first time.)
  *
  * Pad (digital is fine): up/down walk, left/right turn, L1/R1 strafe, L2/R2 look up/down, SQUARE jump,
  * X mine, O place, TRIANGLE next block, SELECT new world, START hide the HUD.
@@ -29,7 +40,7 @@
 #include "psx.h"
 #include "assets.h"
 
-#define WX      64
+#define WX      64                  /* the window of loaded chunks: a ring, 64 x 64 blocks */
 #define WZ      64
 #define WY      32
 #define BS      128                 /* a block, in GTE units (and world units) */
@@ -96,7 +107,7 @@ static signed char corner_off[6][4][3] = {
     { {0,0,0}, {1,0,0}, {0,1,0}, {1,1,0} }, { {0,0,1}, {1,0,1}, {0,1,1}, {1,1,1} },
 };
 
-static unsigned char world[WY][WZ][WX];
+static unsigned char world[WY][WZ][WX];             /* the ring: by global position & 63 (W()) */
 
 /* each unit's exposed faces, by direction: x & 7 | (z & 7) << 3 | y << 6 | tile << 11 */
 static unsigned short uface[NU][UNIT_CAP], ustart[NU][7];
@@ -110,8 +121,31 @@ static unsigned short gstart[NU][7];
 static unsigned char ulod[NU];              /* what its current pick drew: 1 merged */
 static unsigned char uax[6] = { 2, 2, 0, 0, 0, 0 }, vax[6] = { 1, 1, 2, 2, 1, 1 };  /* a face's u, v axes */
 static int max_faces;
-static unsigned char col_h[WZ][WX];                 /* each column's first solid block from the top */
+static unsigned char col_h[WZ][WX];                 /* each column's first solid block from the top (ring) */
 static unsigned char chunk_deep[NCHUNK];            /* the deepest of those in a chunk and a block round it */
+
+/* The ring: slot c holds chunk (slot_cx, slot_cz), the one in the window whose position mod 8 is c's. */
+#define SLOT(cx, cz)    (((cz) & 7) << 3 | ((cx) & 7))
+#define CX0(c)  (slot_cx[c] * CHK)                  /* a slot's chunk: its first block */
+#define CZ0(c)  (slot_cz[c] * CHK)
+#define W(x, y, z)  world[y][(z) & 63][(x) & 63]   /* a block, by global position (loaded ones only) */
+#define OX      (wcx0 * CHK)                        /* the floating origin: corners are relative to it */
+#define OZ      (wcz0 * CHK)
+static short slot_cx[NCHUNK], slot_cz[NCHUNK];
+static unsigned char slot_rows[NCHUNK];     /* generation: rows of columns done (2 a job); 9 = loaded */
+static unsigned char slot_mesh[NCHUNK];     /* its units meshed, of 4 */
+static unsigned char slot_dirty[NCHUNK];    /* units to re-mesh: a neighbour arrived after they were meshed */
+static int wcx0, wcz0, have_window;         /* the window's first chunk */
+static int jobs_left;
+static int job_est[3] = { 60, 60, 60 };     /* scanlines a job of each kind (generate, mesh, re-mesh) takes */
+int job_max[3], job_count[3];               /* for the host */
+
+/* Edits, kept in memory as well as on the host: a chunk generated again (it left the window and came
+   back) gets them. */
+#define MAXEDIT 8192
+static short ed_x[MAXEDIT], ed_z[MAXEDIT];
+static unsigned char ed_y[MAXEDIT], ed_b[MAXEDIT];
+static int n_edits;
 
 /* each unit's faces that face the camera, with their corners, picked for the camera's block clamped to
    the unit's span (ukey): moving elsewhere cannot change which of them face it. Kept in one arena. */
@@ -164,24 +198,25 @@ static int noise2(int x, int z, int sh, int salt)                       /* value
     return a + ((c - a) * fz >> 8);
 }
 
-/* 3D value noise from a precomputed lattice (hashing every cell took seconds): lat holds the values at
-   grid points (gx, gy, gz), (WX >> sh) + 2 by (WY >> sh) + 2 by (WZ >> sh) + 2 */
-#define L3(sh)  ((WX >> (sh)) + 2)
-static unsigned char lat_a[L3(3) * ((WY >> 3) + 2) * L3(3)], lat_b[L3(2) * ((WY >> 2) + 2) * L3(2)];
+/* 3D value noise from a precomputed lattice (hashing every cell took seconds): lat holds a chunk's values
+   at grid points (gx, gy, gz) of spacing 1 << sh, (CHK >> sh) + 2 by (WY >> sh) + 2 by (CHK >> sh) + 2,
+   hashed from global grid positions so chunks meet seamlessly */
+#define LN(sh)  ((CHK >> (sh)) + 2)
+static unsigned char lat_a[LN(3) * ((WY >> 3) + 2) * LN(3)], lat_b[LN(2) * ((WY >> 2) + 2) * LN(2)];
 
-static void lattice(unsigned char *lat, int sh, int salt)
+static void lattice(unsigned char *lat, int sh, int salt, int x0, int z0)
 {
-    int nx = L3(sh), ny = (WY >> sh) + 2, nz = L3(sh), x, y, z;
+    int n = LN(sh), ny = (WY >> sh) + 2, gx = x0 >> sh, gz = z0 >> sh, x, y, z;
 
     for (y = 0; y < ny; y++)
-        for (z = 0; z < nz; z++)
-            for (x = 0; x < nx; x++)
-                lat[(y * nz + z) * nx + x] = hash3(x + salt, y, z) & 255;
+        for (z = 0; z < n; z++)
+            for (x = 0; x < n; x++)
+                lat[(y * n + z) * n + x] = hash3(gx + x + salt, y, gz + z) & 255;
 }
 
-static int noise3(unsigned char *lat, int x, int y, int z, int sh)
+static int noise3(unsigned char *lat, int x, int y, int z, int sh)      /* x, z: within the chunk */
 {
-    int n = L3(sh), m = (1 << sh) - 1, fx, fy, fz, k, v[2];
+    int n = LN(sh), m = (1 << sh) - 1, fx, fy, fz, k, v[2];
     unsigned char *p = lat + (((y >> sh) * n + (z >> sh)) * n + (x >> sh));
 
     fx = smooth8((x & m) << (8 - sh));
@@ -196,18 +231,19 @@ static int noise3(unsigned char *lat, int x, int y, int z, int sh)
     return v[0] + ((v[1] - v[0]) * fy >> 8);
 }
 
-static void generate(void)
+/* rows z0 + r0 .. z0 + r1 - 1 of slot c's chunk */
+static void gen_rows(int c, int r0, int r1)
 {
-    int x, y, z, h, r;
+    int x0 = CX0(c), z0 = CZ0(c), x, y, z, h, r;
     unsigned char *col;
 
-    lattice(lat_a, 3, 0);
-    lattice(lat_b, 2, 99);
-    for (z = 0; z < WZ; z++)
-        for (x = 0; x < WX; x++) {
+    lattice(lat_a, 3, 0, x0, z0);
+    lattice(lat_b, 2, 99, x0, z0);
+    for (z = z0 + r0; z < z0 + r1; z++)
+        for (x = x0; x < x0 + CHK; x++) {
             h = 9 + (noise2(x, z, 4, 1) * 6 + noise2(x, z, 2, 2) * 2) / 256;   /* the surface: 9..16 */
             for (y = 0; y < WY; y++) {
-                col = &world[y][z][x];
+                col = &W(x, y, z);
                 if (y < h)
                     *col = AIR;
                 else if (y == h)
@@ -219,7 +255,7 @@ static void generate(void)
                 else {
                     *col = STONE;
                     if (y > h + 2 && y < WY - 2 &&
-                        (noise3(lat_a, x, y, z, 3) * 3 + noise3(lat_b, x, y, z, 2)) / 4 > 162) {
+                        (noise3(lat_a, x - x0, y, z - z0, 3) * 3 + noise3(lat_b, x - x0, y, z - z0, 2)) / 4 > 162) {
                         *col = AIR;                                 /* caves */
                         continue;
                     }
@@ -235,22 +271,29 @@ static void generate(void)
         }
 }
 
-static int block_at(int x, int y, int z)        /* for meshing: outside the world is air */
+static int loaded(int x, int z)                 /* is column (x, z) generated? */
 {
-    if (x < 0 || z < 0 || x >= WX || z >= WZ || y < 0)
-        return AIR;
-    if (y >= WY)
-        return BEDROCK;
-    return world[y][z][x];
+    int c = SLOT(x >> 3, z >> 3);
+
+    return slot_cx[c] == x >> 3 && slot_cz[c] == z >> 3 && slot_rows[c] == 9;
 }
 
-static int solid(int x, int y, int z)            /* for walking: the world's edge is a wall */
+static int block_at(int x, int y, int z)        /* for meshing: a chunk not loaded counts as solid */
+{
+    if (y < 0)
+        return AIR;
+    if (y >= WY || !loaded(x, z))
+        return BEDROCK;
+    return W(x, y, z);
+}
+
+static int solid(int x, int y, int z)            /* for walking: a chunk not loaded is a wall */
 {
     if (y < 0)
         return 0;
-    if (x < 0 || z < 0 || x >= WX || z >= WZ || y >= WY)
+    if (y >= WY || !loaded(x, z))
         return 1;
-    return world[y][z][x] != AIR;
+    return W(x, y, z) != AIR;
 }
 
 /* the merged faces of unit u, from its own faces (mesh_unit): per direction and layer, an 8 x 8 mask of
@@ -314,22 +357,31 @@ static void merge_unit(int u)
 
 static void mesh_unit(int u)
 {
-    int c = u >> 2, y0 = (u & 3) * 8, x0 = (c % NCX) * CHK, z0 = (c / NCX) * CHK, d, x, y, z, b, n = 0;
+    static unsigned char blk[10 * 10 * 10];         /* the unit and a block round it: [y][z][x], from -1 */
+    static int step[6] = { -1, 1, -100, 100, -10, 10 };
+    int c = u >> 2, y0 = (u & 3) * 8, x0 = CX0(c), z0 = CZ0(c), d, x, y, z, b, n = 0, i;
     unsigned short *out = uface[u];
+    unsigned char *q;
 
+    for (y = -1, q = blk; y < 9; y++)
+        for (z = -1; z < 9; z++)
+            for (x = -1; x < 9; x++, q++)
+                *q = (unsigned)x < 8 && (unsigned)z < 8 && (unsigned)(y0 + y) < WY ?
+                     W(x0 + x, y0 + y, z0 + z) : block_at(x0 + x, y0 + y, z0 + z);
     for (d = 0; d < 6; d++) {
         ustart[u][d] = n < UNIT_CAP ? n : UNIT_CAP;
-        for (y = y0; y < y0 + 8; y++)
-            for (z = z0; z < z0 + CHK; z++)
-                for (x = x0; x < x0 + CHK; x++) {
-                    b = world[y][z][x];
-                    if (b == AIR || block_at(x + ndx[d], y + ndy[d], z + ndz[d]) != AIR)
+        for (y = 0; y < 8; y++)
+            for (z = 0; z < 8; z++) {
+                i = (y + 1) * 100 + (z + 1) * 10 + 1;
+                for (x = 0; x < 8; x++, i++) {
+                    b = blk[i];
+                    if (b == AIR || blk[i + step[d]] != AIR)
                         continue;
                     if (n < UNIT_CAP)
-                        out[n] = (x & 7) | (z & 7) << 3 | y << 6 |
-                                 block_tile[b][d == 2 ? 0 : d == 3 ? 2 : 1] << 11;
+                        out[n] = x | z << 3 | (y0 + y) << 6 | block_tile[b][d == 2 ? 0 : d == 3 ? 2 : 1] << 11;
                     n++;
                 }
+            }
     }
     ustart[u][6] = n < UNIT_CAP ? n : UNIT_CAP;
     if (n > max_faces)
@@ -341,37 +393,20 @@ static void column(int x, int z)
 {
     int y;
 
-    for (y = 0; y < WY && world[y][z][x] == AIR; y++)
+    for (y = 0; y < WY && W(x, y, z) == AIR; y++)
         ;
-    col_h[z][x] = y;
+    col_h[z & 63][x & 63] = y;
 }
 
 static void chunk_depth(int c)
 {
-    int x0 = (c % NCX) * CHK, z0 = (c / NCX) * CHK, x, z, d = 0;
+    int x0 = CX0(c), z0 = CZ0(c), x, z, d = 0;
 
     for (z = z0 - 1; z <= z0 + CHK; z++)
         for (x = x0 - 1; x <= x0 + CHK; x++)
-            if (x >= 0 && z >= 0 && x < WX && z < WZ && col_h[z][x] > d)
-                d = col_h[z][x];
+            if (loaded(x, z) && col_h[z & 63][x & 63] > d)
+                d = col_h[z & 63][x & 63];
     chunk_deep[c] = d;
-}
-
-static void mesh_all(void)
-{
-    int u, x, z;
-
-    for (z = 0; z < WZ; z++)
-        for (x = 0; x < WX; x++)
-            column(x, z);
-    for (u = 0; u < NCHUNK; u++)
-        chunk_depth(u);
-
-    for (u = 0; u < NU; u++) {
-        mesh_unit(u);
-        uhas[u] = 0;
-    }
-    ctail = ftail = 0;
 }
 
 static int pick(int u);
@@ -379,41 +414,207 @@ static int want_lod(int u);
 
 static void remesh(int x, int y, int z)
 {
-    int u;
+    int c, u;
 
-    if (x < 0 || z < 0 || y < 0 || x >= WX || z >= WZ || y >= WY)
+    if (y < 0 || y >= WY || !loaded(x, z))
         return;
-    u = ((z / CHK) * NCX + x / CHK) * 4 + y / 8;
+    c = SLOT(x >> 3, z >> 3);
+    u = c * 4 + (y >> 3);
+    if (slot_mesh[c] <= (y >> 3))
+        return;                                     /* not meshed yet: its job will */
     mesh_unit(u);
     pick(u);
 }
 
 static void set_block(int x, int y, int z, int b)
 {
-    int cx, cz;
+    int cx, cz, c;
 
-    world[y][z][x] = b;
+    W(x, y, z) = b;
     column(x, z);
-    for (cz = (z - 1) / CHK; cz <= (z + 1) / CHK; cz++)
-        for (cx = (x - 1) / CHK; cx <= (x + 1) / CHK; cx++)
-            if (cx >= 0 && cz >= 0 && cx < NCX && cz < NCZ && x + 1 >= 0 && z + 1 >= 0)
-                chunk_depth(cz * NCX + cx);
+    for (cz = (z - 1) >> 3; cz <= (z + 1) >> 3; cz++)
+        for (cx = (x - 1) >> 3; cx <= (x + 1) >> 3; cx++) {
+            c = SLOT(cx, cz);
+            if (slot_cx[c] == cx && slot_cz[c] == cz && slot_rows[c] == 9)
+                chunk_depth(c);
+        }
     remesh(x, y, z);
-    if (x % CHK == 0) remesh(x - 1, y, z);
-    if (x % CHK == CHK - 1) remesh(x + 1, y, z);
-    if (z % CHK == 0) remesh(x, y, z - 1);
-    if (z % CHK == CHK - 1) remesh(x, y, z + 1);
-    if (y % 8 == 0) remesh(x, y - 1, z);
-    if (y % 8 == 7) remesh(x, y + 1, z);
+    if ((x & 7) == 0) remesh(x - 1, y, z);
+    if ((x & 7) == 7) remesh(x + 1, y, z);
+    if ((z & 7) == 0) remesh(x, y, z - 1);
+    if ((z & 7) == 7) remesh(x, y, z + 1);
+    if ((y & 7) == 0) remesh(x, y - 1, z);
+    if ((y & 7) == 7) remesh(x, y + 1, z);
 }
 
-static void spawn(void)
+/* ------------------------------------------------------------------------------- the ring of chunks */
+
+static void apply_edits(int c)
+{
+    int i;
+
+    for (i = 0; i < n_edits; i++)
+        if (ed_x[i] >> 3 == slot_cx[c] && ed_z[i] >> 3 == slot_cz[c])
+            W(ed_x[i], ed_y[i], ed_z[i]) = ed_b[i];
+}
+
+static int in_window(int cx, int cz)            /* does the ring hold chunk (cx, cz)? */
+{
+    int c = SLOT(cx, cz);
+
+    return slot_cx[c] == cx && slot_cz[c] == cz;
+}
+
+/* a generation job: two rows of columns, or (the fifth) the chunk's edits and columns; then the
+   neighbours meshed without it get re-meshed */
+static void gen_step(int c)
+{
+    static int nx[4] = { -1, 1, 0, 0 }, nz[4] = { 0, 0, -1, 1 };
+    int x, z, k, n, cx, cz;
+
+    if (slot_rows[c] < 8) {
+        gen_rows(c, slot_rows[c], slot_rows[c] + 2);
+        slot_rows[c] += 2;
+        return;
+    }
+    apply_edits(c);
+    for (z = CZ0(c); z < CZ0(c) + CHK; z++)
+        for (x = CX0(c); x < CX0(c) + CHK; x++)
+            column(x, z);
+    slot_rows[c] = 9;
+    chunk_depth(c);
+    for (k = 0; k < 4; k++) {
+        cx = slot_cx[c] + nx[k];
+        cz = slot_cz[c] + nz[k];
+        n = SLOT(cx, cz);
+        if (!in_window(cx, cz) || slot_rows[n] != 9)
+            continue;
+        chunk_depth(n);
+        slot_dirty[n] |= (1 << slot_mesh[n]) - 1;
+    }
+}
+
+static int neighbours_loaded(int c)             /* those in the window, that is */
+{
+    return (!in_window(slot_cx[c] - 1, slot_cz[c]) || loaded(CX0(c) - 1, CZ0(c))) &&
+           (!in_window(slot_cx[c] + 1, slot_cz[c]) || loaded(CX0(c) + CHK, CZ0(c))) &&
+           (!in_window(slot_cx[c], slot_cz[c] - 1) || loaded(CX0(c), CZ0(c) - 1)) &&
+           (!in_window(slot_cx[c], slot_cz[c] + 1) || loaded(CX0(c), CZ0(c) + CHK));
+}
+
+static int chunk_dist(int c)                    /* blocks, eye to the chunk's centre; behind counts more */
+{
+    int dx = (camx >> SH) - CX0(c) - 4, dz = (camz >> SH) - CZ0(c) - 4, d;
+
+    d = (dx < 0 ? -dx : dx) > (dz < 0 ? -dz : dz) ? (dx < 0 ? -dx : dx) : (dz < 0 ? -dz : dz);
+    if (-dx * view_fx - dz * view_fz < 0)
+        d += 16;
+    return d;
+}
+
+/* The world's background work, nearest first, for up to `budget` scanlines (< 0: all of it): generate
+   chunks, mesh them once their neighbours are loaded, re-mesh units a neighbour arrived after. A job
+   starts only if it should fit (by the most it took lately), so a frame is not overrun; but one runs at
+   least every fourth frame, so a busy view still gets its world. */
+static void world_jobs(int budget)
+{
+    static int idle;
+    int c, best, bd, d, k, kind, dt;
+    u32 t0 = HBLANKS(), t;
+
+    for (;;) {
+        best = -1;
+        bd = 0x7FFFFFFF;
+        jobs_left = 0;
+        for (c = 0; c < NCHUNK; c++) {
+            if (slot_rows[c] == 9 && slot_mesh[c] == 4 && !slot_dirty[c])
+                continue;
+            jobs_left++;
+            if (slot_rows[c] == 9 && slot_mesh[c] < 4 && !neighbours_loaded(c))
+                continue;                           /* its neighbours first */
+            d = chunk_dist(c) + (slot_rows[c] == 9 && slot_mesh[c] == 4 ? 64 : 0);     /* re-meshing: last */
+            if (d < bd) {
+                bd = d;
+                best = c;
+            }
+        }
+        if (best < 0)
+            return;
+        kind = slot_rows[best] < 9 ? 0 : slot_mesh[best] < 4 ? 1 : 2;
+        if (budget >= 0 && ((HBLANKS() - t0) & 0xFFFF) + job_est[kind] > (u32)budget && ++idle < 4)
+            return;
+        idle = 0;
+        t = HBLANKS();
+        if (kind == 0)
+            gen_step(best);
+        else if (kind == 1) {
+            k = best * 4 + slot_mesh[best]++;
+            mesh_unit(k);
+            uhas[k] = 0;
+        } else {
+            for (k = 0; !(slot_dirty[best] >> k & 1); k++)
+                ;
+            slot_dirty[best] &= ~(1 << k);
+            mesh_unit(best * 4 + k);
+            ukey[best * 4 + k][0] = -32768;         /* re-pick it; draw the old pick meanwhile */
+        }
+        dt = (HBLANKS() - t) & 0xFFFF;
+        job_est[kind] = dt > job_est[kind] ? dt : job_est[kind] - (job_est[kind] >> 4);
+        job_max[kind] = dt > job_max[kind] ? dt : job_max[kind];
+        job_count[kind]++;
+    }
+}
+
+/* Keep the window round the eye: it moves once the eye comes within R - 2 blocks of an edge (so walking
+   to and fro over a chunk's edge does not regenerate a row each time), to leave at least R on each side.
+   Slots whose chunk left get the one arriving; cached corners shift with the origin. */
+static void follow(void)
+{
+    int bx = camx >> SH, bz = camz >> SH, nx = wcx0, nz = wcz0, c, cx, cz, dx, dz, i, u;
+    u32 v;
+
+    if (!have_window || bx - (R - 2) < wcx0 * CHK || bx + (R - 2) > wcx0 * CHK + 63)
+        nx = (bx - R) >> 3;
+    if (!have_window || bz - (R - 2) < wcz0 * CHK || bz + (R - 2) > wcz0 * CHK + 63)
+        nz = (bz - R) >> 3;
+    if (have_window && nx == wcx0 && nz == wcz0)
+        return;
+    if (have_window) {
+        dx = (nx - wcx0) * CHK * BS;
+        dz = (nz - wcz0) * CHK * BS;
+        for (i = 0; i < ctail; i++) {
+            v = cverts[i * 2];
+            cverts[i * 2] = VXY(SX(v) - dx, SY(v));
+            cverts[i * 2 + 1] -= dz;
+        }
+    }
+    wcx0 = nx;
+    wcz0 = nz;
+    have_window = 1;
+    for (c = 0; c < NCHUNK; c++) {
+        cx = wcx0 + (((c & 7) - wcx0) & 7);
+        cz = wcz0 + (((c >> 3) - wcz0) & 7);
+        if (slot_cx[c] == cx && slot_cz[c] == cz)
+            continue;
+        slot_cx[c] = cx;
+        slot_cz[c] = cz;
+        slot_rows[c] = slot_mesh[c] = slot_dirty[c] = 0;
+        chunk_deep[c] = 0;
+        for (u = c * 4; u < c * 4 + 4; u++) {
+            uhas[u] = 0;
+            for (i = 0; i < 7; i++)
+                ustart[u][i] = gstart[u][i] = 0;
+        }
+    }
+}
+
+static void spawn(void)                         /* on the ground of the column at (px, pz) */
 {
     int y;
 
-    px = (WX / 2) * BS + BS / 2;
-    pz = (WZ / 2) * BS + BS / 2;
-    for (y = 0; y < WY && !solid(WX / 2, y, WZ / 2); y++)
+    px = (px & ~(BS - 1)) + BS / 2;
+    pz = (pz & ~(BS - 1)) + BS / 2;
+    for (y = 0; y < WY && !solid(px >> SH, y, pz >> SH); y++)
         ;
     py = y * BS;
     vy = 0;
@@ -500,7 +701,7 @@ static int aim(int *hx, int *hy, int *hz, int *ex, int *ey, int *ez)
         bx = x >> SH; by = y >> SH; bz = z >> SH;
         if (bx == *ex && by == *ey && bz == *ez)
             continue;
-        if (by >= 0 && solid(bx, by, bz) && bx >= 0 && bz >= 0 && bx < WX && bz < WZ && by < WY) {
+        if (by >= 0 && by < WY && loaded(bx, bz) && solid(bx, by, bz)) {
             *hx = bx; *hy = by; *hz = bz;
             return 1;
         }
@@ -515,7 +716,7 @@ static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v;
 
 static int chunk_in_range(int c)                /* any column of it within R blocks of the camera */
 {
-    int x0 = (c % NCX) * CHK, z0 = (c / NCX) * CHK, bx = camx >> SH, bz = camz >> SH, dx, dz;
+    int x0 = CX0(c), z0 = CZ0(c), bx = camx >> SH, bz = camz >> SH, dx, dz;
 
     dx = bx < x0 ? x0 - bx : bx > x0 + CHK - 1 ? bx - (x0 + CHK - 1) : 0;
     dz = bz < z0 ? z0 - bz : bz > z0 + CHK - 1 ? bz - (z0 + CHK - 1) : 0;
@@ -567,7 +768,7 @@ static void compact(void)
 /* pick a unit's faces that face the camera, with their corners; 0 if the arena had no room */
 static int pick(int u)
 {
-    int c = u >> 2, x0 = (c % NCX) * CHK, z0 = (c / NCX) * CHK, y0 = (u & 3) * 8;
+    int c = u >> 2, x0 = CX0(c), z0 = CZ0(c), y0 = (u & 3) * 8;
     int kx = clampi(camx >> SH, x0 - 1, x0 + CHK), ky = clampi(camy >> SH, y0 - 1, y0 + 8);
     int kz = clampi(camz >> SH, z0 - 1, z0 + CHK);
     int d, i, k, x, y, z, li, nf, nc, cs, fs, tries, lod = want_lod(u), w, h, sc[3];
@@ -612,8 +813,8 @@ static int pick(int u)
                             goto full;
                         lstamp[li] = lcur;
                         lslot[li] = nc;
-                        cverts[(cs + nc) * 2] = VXY((x0 + lx) * BS, (y0 + ly) * BS);   /* world: one */
-                        cverts[(cs + nc) * 2 + 1] = (z0 + lz) * BS;     /* transform for all, no cracks */
+                        cverts[(cs + nc) * 2] = VXY((x0 + lx - OX) * BS, (y0 + ly) * BS);  /* from the */
+                        cverts[(cs + nc) * 2 + 1] = (z0 + lz - OZ) * BS;    /* origin: one transform, no cracks */
                         nc++;
                     }
                     fslot[fs + nf][k] = lslot[li];
@@ -644,7 +845,7 @@ static int pick(int u)
    them down to LODD - 1, so one at the boundary does not flip back and forth. */
 static int want_lod(int u)
 {
-    int c = u >> 2, dx = (camx >> SH) - (c % NCX) * CHK - 4, dz = (camz >> SH) - (c / NCX) * CHK - 4;
+    int c = u >> 2, dx = (camx >> SH) - CX0(c) - 4, dz = (camz >> SH) - CZ0(c) - 4;
     int dy = (camy >> SH) - (u & 3) * 8 - 4, m;
 
     if (gstart[u][6] == 0xFFFF)
@@ -657,7 +858,7 @@ static int want_lod(int u)
 
 static int stale(int u)
 {
-    int c = u >> 2, x0 = (c % NCX) * CHK, z0 = (c / NCX) * CHK, y0 = (u & 3) * 8;
+    int c = u >> 2, x0 = CX0(c), z0 = CZ0(c), y0 = (u & 3) * 8;
 
     return !uhas[u] || ulod[u] != want_lod(u) || ukey[u][0] != clampi(camx >> SH, x0 - 1, x0 + CHK) ||
            ukey[u][1] != clampi(camy >> SH, y0 - 1, y0 + 8) || ukey[u][2] != clampi(camz >> SH, z0 - 1, z0 + CHK);
@@ -686,8 +887,8 @@ static void refresh(int budget)
             n_inrange++;
             if (!stale(u))
                 continue;
-            wx = ((c % NCX) * CHK + 4) * BS - camx;
-            wz = ((c / NCX) * CHK + 4) * BS - camz;
+            wx = (CX0(c) + 4) * BS - camx;
+            wz = (CZ0(c) + 4) * BS - camz;
             dd = (wx < 0 ? -wx : wx) + (wz < 0 ? -wz : wz) + ((s * 8 + 4) * BS - camy < 0 ? camy - (s * 8 + 4) * BS
                                                                                          : (s * 8 + 4) * BS - camy);
             if ((wx * view_fx + wz * view_fz) >> 12 < -URAD)
@@ -963,15 +1164,17 @@ static void place(int tx, int ty, int tz)
 /* cull the units in range against the view, project and draw the rest; returns the faces drawn */
 static int draw_world(u32 *ot)
 {
-    int c, s, u, x0, y0, z0, wx, wy, wz, vx, vy, vz, *m = cam_m, drawn = 0, above;
+    int c, s, u, x0, y0, z0, wx, wy, wz, vx, vy, vz, *m = cam_m, drawn = 0, above, lx, lz;
 
     n_projected = n_drawn_units = n_buried = 0;
     /* above ground, nothing wholly under the surface of every column around it shows */
-    above = camx >= 0 && camz >= 0 && camx < WX * BS && camz < WZ * BS && camy >> SH <= col_h[camz >> SH][camx >> SH];
-    place(-camx, -camy, -camz);                 /* corners are in world units: 64 blocks fit 16 bits */
+    above = loaded(camx >> SH, camz >> SH) && camy >> SH <= col_h[(camz >> SH) & 63][(camx >> SH) & 63];
+    lx = camx - OX * BS;                        /* the eye from the origin: the window's 64 blocks fit 16 bits */
+    lz = camz - OZ * BS;
+    place(-lx, -camy, -lz);
     for (c = 0; c < NCHUNK; c++) {
-        x0 = (c % NCX) * CHK;
-        z0 = (c / NCX) * CHK;
+        x0 = CX0(c);
+        z0 = CZ0(c);
         for (s = 0; s < 4; s++) {
             u = c * 4 + s;
             if (!uhas[u] || ufn[u] == 0)
@@ -994,7 +1197,7 @@ static int draw_world(u32 *ot)
             if (n_projected + ucn[u] > MAXP)
                 continue;
             gte_rtpt(cverts + ucs[u] * 2, psxy + n_projected, psz + n_projected, ucn[u]);
-            drawn += emit(ot, u, n_projected, -camx, -camy, -camz);
+            drawn += emit(ot, u, n_projected, -lx, -camy, -lz);
             n_projected += ucn[u];
             n_drawn_units++;
         }
@@ -1156,7 +1359,7 @@ static char *cat(char *d, char *s)
 
 /* --------------------------------------------------------------------------- kept on the host */
 
-static int edit_fd = -1;                    /* world-SEED.edits, open to append while a host serves */
+static int edit_fd = -1;                    /* world-SEED.blocks, open to append while a host serves */
 static u32 ebuf[256];
 static int saved_pos[5];
 
@@ -1165,37 +1368,73 @@ static char *save_name(char *d, char *ext)
     return cat(cat(num(cat(d, "world-"), (int)seed), "."), ext);
 }
 
-/* An edit: x | z << 6 | y << 12 | block << 17. */
+static void remember(int x, int y, int z, int b)    /* the edit in memory: one per block, the latest */
+{
+    int i;
+
+    for (i = 0; i < n_edits; i++)
+        if (ed_x[i] == x && ed_z[i] == z && ed_y[i] == y) {
+            ed_b[i] = b;
+            return;
+        }
+    if (n_edits < MAXEDIT && x == (short)x && z == (short)z) {
+        ed_x[n_edits] = x; ed_y[n_edits] = y; ed_z[n_edits] = z; ed_b[n_edits] = b;
+        n_edits++;
+    }
+}
+
+/* An edit, 8 bytes: (x & 0x3FFFFF) | y << 22 | block << 27, then z. */
 static void record_edit(int x, int y, int z, int b)
 {
-    u32 e = x | z << 6 | y << 12 | (u32)b << 17;
+    u32 e[2];
 
-    if (edit_fd >= 0 && host_write(edit_fd, &e, 4) != 4) {
+    remember(x, y, z, b);
+    e[0] = (x & 0x3FFFFF) | (u32)y << 22 | (u32)b << 27;
+    e[1] = z;
+    if (edit_fd >= 0 && host_write(edit_fd, e, 8) != 8) {
         host_close(edit_fd);
         edit_fd = -1;                           /* the host went away: carry on unsaved */
     }
 }
 
-static int replay_edits(void)               /* onto the generated world, before meshing */
+static int sext22(u32 v) { return (int)(v << 10) >> 10; }
+
+/* the edits into memory, before the world is generated; the 64 x 64 world's .edits log (4 bytes each:
+   x | z << 6 | y << 12 | block << 17) is converted, once */
+static int load_edits(void)
 {
     char name[32];
-    int fd, n, i, count = 0;
-    u32 e;
+    int fd, n, i, old = 0;
 
-    save_name(name, "edits");
+    n_edits = 0;
+    save_name(name, "blocks");
     fd = host_open(name, HOST_READ);
+    if (fd < 0) {
+        save_name(name, "edits");
+        fd = host_open(name, HOST_READ);
+        old = 1;
+    }
     if (fd < 0)
         return 0;
-    while ((n = host_read(fd, ebuf, sizeof ebuf)) > 0) {
-        for (i = 0; i < n / 4; i++) {
-            e = ebuf[i];
-            if ((e >> 17) < NBLOCK)
-                world[e >> 12 & 31][e >> 6 & 63][e & 63] = e >> 17;
-        }
-        count += n / 4;
-    }
+    while ((n = host_read(fd, ebuf, sizeof ebuf)) > 0)
+        for (i = 0; old ? i < n / 4 : i + 1 < n / 4; i += old ? 1 : 2)
+            if (old && (ebuf[i] >> 17) < NBLOCK)
+                remember(ebuf[i] & 63, ebuf[i] >> 12 & 31, ebuf[i] >> 6 & 63, ebuf[i] >> 17);
+            else if (!old && (ebuf[i] >> 27) < NBLOCK)
+                remember(sext22(ebuf[i]), ebuf[i] >> 22 & 31, (int)ebuf[i + 1], ebuf[i] >> 27);
     host_close(fd);
-    return count;
+    if (old) {                                  /* write them out in the new form */
+        save_name(name, "blocks");
+        fd = host_open(name, HOST_WRITE);
+        for (i = 0; fd >= 0 && i < n_edits; i++) {
+            ebuf[0] = (ed_x[i] & 0x3FFFFF) | (u32)ed_y[i] << 22 | (u32)ed_b[i] << 27;
+            ebuf[1] = ed_z[i];
+            host_write(fd, ebuf, 8);
+        }
+        if (fd >= 0)
+            host_close(fd);
+    }
+    return n_edits;
 }
 
 static void save_player(void)               /* every few seconds, if moved */
@@ -1222,9 +1461,9 @@ static void load_player(void)
     save_name(name, "player");
     if (host_load(name, pos, sizeof pos) != sizeof pos)
         return;
-    if (pos[0] < BS || pos[0] >= (WX - 1) * BS || pos[2] < BS || pos[2] >= (WZ - 1) * BS || pos[1] < 0 ||
-        pos[1] >= WY * BS || box_hits(pos[0], pos[1], pos[2]))
-        return;                                 /* off the map or inside a block now: the spawn point */
+    if (pos[0] >> SH != (short)(pos[0] >> SH) || pos[2] >> SH != (short)(pos[2] >> SH) || pos[1] < 0 ||
+        pos[1] >= WY * BS)
+        return;                                 /* nonsense: the spawn point */
     px = pos[0]; py = pos[1]; pz = pos[2]; yaw = pos[3] & 1023; pitch = pos[4];
 }
 
@@ -1239,35 +1478,43 @@ static void splash(char *what)
 
 static void new_world(u32 s)
 {
-    u32 t0, t1;
+    u32 t0;
     char name[32];
-    int edits;
+    int edits, c;
 
     if (edit_fd >= 0)
         host_close(edit_fd);
     seed = s;
     max_faces = 0;
     splash("CARVING THE WORLD");
-    t0 = HBLANKS();
-    generate();
-    t1 = HBLANKS();
-    edits = replay_edits();
-    mesh_all();
-    spawn();
+    edits = load_edits();
+    for (c = 0; c < NCHUNK; c++)
+        slot_cx[c] = slot_cz[c] = 0x7FFF;           /* no chunk */
+    have_window = ctail = ftail = 0;
+    px = 32 * BS;                                   /* the spawn point: where the 64 x 64 world's centre was */
+    pz = 32 * BS;
+    py = -1;
     yaw = 128;
     pitch = -40;
     load_player();
+    camx = px;
+    camz = pz;
+    t0 = HBLANKS();
+    follow();
+    world_jobs(-1);                                 /* the window round you, all of it */
+    if (py < 0 || box_hits(px, py, pz))
+        spawn();                                    /* no place kept, or inside a block now */
     saved_pos[0] = px; saved_pos[1] = py; saved_pos[2] = pz; saved_pos[3] = yaw; saved_pos[4] = pitch;
     host_save("last-world", &seed, 4);
-    save_name(name, "edits");
+    save_name(name, "blocks");
     edit_fd = host_open(name, HOST_APPEND);
     if (edit_fd >= 0)
-        printf("Frostdelve: world %d kept on the host: %d edits replayed\n", (int)seed, edits);
+        printf("Frostdelve: world %d kept on the host: %d edits\n", (int)seed, edits);
     player();
     setup_camera();
     refresh(-1);
-    printf("Frostdelve: world %d: generated in %d ms, meshed in %d ms, %d faces in the fullest chunk\n", (int)seed,
-           (int)(((t1 - t0) & 0xFFFF) * 1000 / 15734), (int)(((HBLANKS() - t1) & 0xFFFF) * 1000 / 15734), max_faces);
+    printf("Frostdelve: world %d: 64 chunks generated and meshed in %d ms, %d faces in the fullest unit\n",
+           (int)seed, (int)(((HBLANKS() - t0) & 0xFFFF) * 1000 / 15734), max_faces);
 }
 
 int main(void)
@@ -1306,14 +1553,14 @@ int main(void)
             sel = (sel + 1) % NPLACE;
         player();
         hit = aim(&hx, &hy, &hz, &ex, &ey, &ez);
-        if (hit && pad_pressed & PAD_CROSS && world[hy][hz][hx] != BEDROCK) {
+        if (hit && pad_pressed & PAD_CROSS && W(hx, hy, hz) != BEDROCK) {
             set_block(hx, hy, hz, AIR);
             record_edit(hx, hy, hz, AIR);
         }
-        if (hit && pad_pressed & PAD_CIRCLE && ey >= 0 && ey < WY && ex >= 0 && ex < WX && ez >= 0 && ez < WZ) {
-            world[ey][ez][ex] = placeable[sel];
+        if (hit && pad_pressed & PAD_CIRCLE && ey >= 0 && ey < WY && loaded(ex, ez)) {
+            W(ex, ey, ez) = placeable[sel];
             if (box_hits(px, py, pz))
-                world[ey][ez][ex] = AIR;            /* not inside the player */
+                W(ex, ey, ez) = AIR;                /* not inside the player */
             else {
                 set_block(ex, ey, ez, placeable[sel]);
                 record_edit(ex, ey, ez, placeable[sel]);
@@ -1322,10 +1569,14 @@ int main(void)
         }
 
         t0 = HBLANKS();
+        follow();
         setup_camera();
         n_picked = 0;
         budget = FRAME_LINES - work;                /* what the last frame left over, so it never costs one */
         refresh(budget > BUDGET ? BUDGET : budget < 8 ? 8 : budget);
+        t1 = HBLANKS();
+        budget -= (t1 - t0) & 0xFFFF;               /* then the world's jobs, in what is left */
+        world_jobs(budget < 8 ? 8 : budget);
         t1 = HBLANKS();
 
         ot = ots[frame_count & 1];
@@ -1338,8 +1589,8 @@ int main(void)
         if (hit) {                                  /* the outline's corners, after the world's */
             hl = n_projected;
             for (k = 0; k < 9; k++) {
-                cverts[(MAXC - 9 + k) * 2] = k < 8 ? VXY((hx + (k & 1)) * BS, (hy + (k >> 1 & 1)) * BS) : 0;
-                cverts[(MAXC - 9 + k) * 2 + 1] = k < 8 ? (hz + (k >> 2)) * BS : 0;
+                cverts[(MAXC - 9 + k) * 2] = k < 8 ? VXY((hx + (k & 1) - OX) * BS, (hy + (k >> 1 & 1)) * BS) : 0;
+                cverts[(MAXC - 9 + k) * 2 + 1] = k < 8 ? (hz + (k >> 2) - OZ) * BS : 0;
             }
             gte_rtpt(cverts + (MAXC - 9) * 2, psxy + hl, psz + hl, 9);
         }
@@ -1365,8 +1616,8 @@ int main(void)
             s = num(s, n_buried);
             s = cat(s, " STALE ");
             s = num(s, n_stale);
-            s = cat(s, " SPLIT ");
-            s = num(s, nsplit);
+            s = cat(s, " JOBS ");
+            s = num(s, jobs_left);
             s = cat(s, " REFRESH ");
             num(s, ((t1 - t0) & 0xFFFF) * 100 / 263);
             text(8, 32, line, 1, RGB(160, 180, 210), RGB(110, 130, 170), BLEND_NONE);
@@ -1386,7 +1637,7 @@ int main(void)
         }
         if (frame_count % 150 == 0)
             save_player();
-        work = ((HBLANKS() - t0) & 0xFFFF) - (int)((t1 - t0) & 0xFFFF);   /* all but the refresh */
+        work = ((HBLANKS() - t0) & 0xFFFF) - (int)((t1 - t0) & 0xFFFF);   /* all but refresh and jobs */
         stat_work = work;
         frame_end();
     }
