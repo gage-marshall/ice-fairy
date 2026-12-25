@@ -902,6 +902,101 @@ static void setup_camera(void)
     mat_mul(rx, ry, cam_m);                     /* world -> camera: Rx(-pitch) Ry(-yaw) */
 }
 
+/* ------------------------------------------------------------------------------------------- stars */
+
+#define NSTAR   480
+
+static short star_d[NSTAR][3];              /* direction, 4096 long; y < 0 is up */
+static unsigned char star_b[NSTAR], star_t[NSTAR], star_tw[NSTAR];  /* brightness, tint, twinkle phase */
+static int nstar;
+
+static int isqrt(int v)
+{
+    int r = 0, b = 1 << 30;
+
+    while (b > v)
+        b >>= 2;
+    for (; b; b >>= 2) {
+        if (v >= r + b) {
+            v -= r + b;
+            r = (r >> 1) + b;
+        } else
+            r >>= 1;
+    }
+    return r;
+}
+
+/* Stars over the upper sky, a third of them crowded towards a tilted band (a galaxy edge-on). */
+static void make_stars(void)
+{
+    int x, y, z, l, d, k;
+
+    for (nstar = 0; nstar < NSTAR;) {
+        x = (int)(rnd() % 8193) - 4096;
+        y = (int)(rnd() % 8193) - 4096;
+        z = (int)(rnd() % 8193) - 4096;
+        l = (x >> 4) * (x >> 4) + (y >> 4) * (y >> 4) + (z >> 4) * (z >> 4);
+        if (l > 65536 || l < 4096)
+            continue;                           /* inside the unit sphere, not too near its centre */
+        l = isqrt(l) << 4;
+        x = x * 4096 / l; y = y * 4096 / l; z = z * 4096 / l;
+        if (nstar % 3 == 0) {                   /* squash towards the band's plane, normal (0.42, 0.55, 0.72) */
+            d = (x * 1720 + y * 2253 + z * 2949) >> 12;
+            k = d * 7 / 8;
+            x -= k * 1720 >> 12; y -= k * 2253 >> 12; z -= k * 2949 >> 12;
+            l = isqrt((x >> 4) * (x >> 4) + (y >> 4) * (y >> 4) + (z >> 4) * (z >> 4)) << 4;
+            if (l == 0)
+                continue;
+            x = x * 4096 / l; y = y * 4096 / l; z = z * 4096 / l;
+        }
+        if (y > -40)
+            continue;                           /* below the horizon: the snow hides those */
+        star_d[nstar][0] = x; star_d[nstar][1] = y; star_d[nstar][2] = z;
+        k = rnd() % 100;
+        star_b[nstar] = k < 4 ? 255 : k < 16 ? 170 + rnd() % 60 : 50 + rnd() % 100;
+        star_t[nstar] = rnd() % 8;              /* 0-3 white, 4-6 blue, 7 warm */
+        star_tw[nstar] = rnd() % 3 ? 0 : 1 + rnd() % 255;
+        nstar++;
+    }
+}
+
+static void dot(u32 *ot, int x, int y, u32 c)
+{
+    u32 *p = prim_ot(ot, OT_N - 1, 2);              /* the farthest bucket: drawn first, under the world */
+
+    p[0] = 0x68000000 | c;
+    p[1] = (u32)y << 16 | x;
+}
+
+static void draw_stars(u32 *ot)
+{
+    int *m = cam_m, i, X, Y, Z, x, y, b;
+    u32 c;
+
+    for (i = 0; i < nstar; i++) {
+        Z = (m[6] * star_d[i][0] + m[7] * star_d[i][1] + m[8] * star_d[i][2]) >> 12;
+        if (Z < 600)
+            continue;                           /* behind, or too far off the side to be on screen */
+        X = (m[0] * star_d[i][0] + m[1] * star_d[i][1] + m[2] * star_d[i][2]) >> 12;
+        Y = (m[3] * star_d[i][0] + m[4] * star_d[i][1] + m[5] * star_d[i][2]) >> 12;
+        x = SCREEN_W / 2 + X * 170 / Z;
+        y = SCREEN_H / 2 + Y * 170 / Z;
+        if (x < 1 || y < 1 || x >= SCREEN_W - 1 || y >= SCREEN_H - 1)
+            continue;
+        b = star_b[i];
+        if (star_tw[i])                         /* twinkle: down to half and back, at its own pace */
+            b = b * (3072 + isin1k((frame_count * (8 + (star_tw[i] & 15)) + star_tw[i] * 4) & 1023)) >> 12;
+        c = star_t[i] < 4 ? RGB(b, b, b) : star_t[i] < 7 ? RGB(b * 3 >> 2, b * 7 >> 3, b) :
+            RGB(b, b * 13 >> 4, b * 9 >> 4);
+        dot(ot, x, y, c);
+        if (star_b[i] == 255) {                 /* the brightest get a small cross */
+            c = c >> 2 & 0x3F3F3F;
+            dot(ot, x - 1, y, c); dot(ot, x + 1, y, c);
+            dot(ot, x, y - 1, c); dot(ot, x, y + 1, c);
+        }
+    }
+}
+
 /* --------------------------------------------------------------------------------------------- HUD */
 
 static char *num(char *d, int v)
@@ -1059,6 +1154,7 @@ int main(void)
     for (i = 0; i < 512; i++)
         fog[i] = i * 8 < FOG0 ? 256 : i * 8 > FOG1 ? 0 : (FOG1 - i * 8) * 256 / (FOG1 - FOG0);
     make_colours();
+    make_stars();
     if (host_load("last-world", &seed, 4) != 4)
         seed = 1225;
     new_world(seed);
@@ -1102,6 +1198,7 @@ int main(void)
         frame_begin(RGB(5, 7, 18));
         ot_clear(ot, OT_N);
         nsplit = 0;
+        draw_stars(ot);
         drawn = draw_world(ot);
         hl = -1;
         if (hit) {                                  /* the outline's corners, after the world's */
