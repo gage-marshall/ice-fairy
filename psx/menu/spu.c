@@ -33,6 +33,8 @@
 #define SPUCNT      SPU16(0x1AA)
 #define XFER_CTRL   SPU16(0x1AC)
 #define SPUSTAT     SPU16(0x1AE)
+#define REVERB_BASE SPU16(0x1A2)
+#define REVERB(i)   SPU16(0x1C0 + (i) * 2)
 
 #define D4_MADR (*(volatile u32 *)0x1F8010C0)
 #define D4_BCR  (*(volatile u32 *)0x1F8010C4)
@@ -40,6 +42,7 @@
 #define DPCR    (*(volatile u32 *)0x1F8010F0)
 
 static int next_voice;
+static u32 eon;                         /* EON's bits: the SPU's own register is not read back */
 
 static void wait_mode(int m)            /* SPUSTAT's low bits follow SPUCNT's after a moment */
 {
@@ -63,6 +66,8 @@ void spu_init(void)
     XFER_CTRL = 0x0004;                 /* normal transfer fill */
     RVOL_L = RVOL_R = 0;
     PMON_LO = PMON_HI = NON_LO = NON_HI = EON_LO = EON_HI = 0;
+    SPUCNT = 0xC000;                    /* reverb off until spu_reverb */
+    eon = 0;
     CDVOL_L = CDVOL_R = 0;
     for (v = 0; v < 24; v++) {
         V_VOLL(v) = V_VOLR(v) = 0;
@@ -92,7 +97,7 @@ void spu_upload(u32 addr, u32 *data, u32 bytes)
     wait_mode(0);
 }
 
-void spu_play(u32 addr, int pitch, int vol, int pan)
+int spu_play(u32 addr, int pitch, int vol, int pan)
 {
     int v = next_voice, l, r;
 
@@ -107,6 +112,34 @@ void spu_play(u32 addr, int pitch, int vol, int pan)
     V_PITCH(v) = pitch > 0x3FFF ? 0x3FFF : pitch;
     V_ADDR(v) = addr >> 3;
     KON_LO = 1 << v;
+    return v;
+}
+
+void spu_reverb(unsigned short *preset, u32 size, int vol)
+{
+    static u32 zero[256];
+    u32 base = (0x80000 - size) & ~7, a;
+    int i;
+
+    SPUCNT = SPUCNT & ~0x0080;          /* stop the reverb writing its work area while we set it up */
+    RVOL_L = RVOL_R = 0;
+    for (a = base; a < 0x80000; a += sizeof zero)   /* the last block may wrap to the capture buffers at 0 */
+        spu_upload(a, zero, sizeof zero);
+    REVERB_BASE = base >> 3;
+    for (i = 0; i < 32; i++)
+        REVERB(i) = preset[i];
+    RVOL_L = RVOL_R = vol;
+    SPUCNT = SPUCNT | 0x0080;           /* reverb master enable */
+}
+
+void spu_reverb_voice(int v, int on)
+{
+    if (on)
+        eon |= 1 << v;
+    else
+        eon &= ~(1 << v);
+    EON_LO = eon & 0xFFFF;
+    EON_HI = eon >> 16;
 }
 
 void spu_stop_all(void)

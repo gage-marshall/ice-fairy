@@ -35,6 +35,15 @@ void gte_ncct(u32 *nrm, u32 *rgb, int n, u32 rgbc);
 #define BELL_ADDR   0x1010          /* SPU RAM: past the reserved capture buffers */
 #define BASS_ADDR   (BELL_ADDR + BELL_BYTES)
 
+/* Sony's "Hall" reverb preset (psx-spx, SPU Reverb Examples): registers 0x1C0-0x1FE, work area 0xADE0 bytes */
+static unsigned short hall[32] = {
+    0x01A5, 0x0139, 0x6000, 0x5000, 0x4C00, 0xB800, 0xBC00, 0xC000,
+    0x6000, 0x5C00, 0x15BA, 0x11BB, 0x14C2, 0x10BD, 0x11BC, 0x0DC1,
+    0x11C0, 0x0DC3, 0x0DC0, 0x09C1, 0x0BC4, 0x07C1, 0x0A00, 0x06CD,
+    0x09C2, 0x05C1, 0x05C0, 0x041A, 0x0274, 0x013A, 0x8000, 0x8000,
+};
+#define HALL_SIZE   0xADE0
+
 static u32 ots[2][OT_N];          /* pipelined: the GPU reads last frame's while we fill this one */
 static u32 mv[N_VERTS * 2], mn[N_VERTS * 2];
 static u32 sxy[N_VERTS], sz[N_VERTS], col[N_VERTS];
@@ -206,6 +215,7 @@ int main(void)
     spu_init();
     spu_upload(BELL_ADDR, bell_adpcm, BELL_BYTES);
     spu_upload(BASS_ADDR, bass_adpcm, BASS_BYTES);
+    spu_reverb(hall, HALL_SIZE, 0x3800);
     fx_gte_on();
     gte_set_screen(160 << 16, 120 << 16, 300);
     gte_set_bk(0x140, 0x180, 0x280);
@@ -235,9 +245,9 @@ int main(void)
             if (seq_lines >= STEP_LINES)
                 seq_lines = 0;                          /* after a halt: carry on, no catch-up burst */
             if (song_lead[step])
-                spu_play(BELL_ADDR, song_lead[step], 0x1C00, fsin(step * 48) >> 6);
+                spu_reverb_voice(spu_play(BELL_ADDR, song_lead[step], 0x1C00, fsin(step * 48) >> 6), 1);
             if (song_bass[step]) {
-                spu_play(BASS_ADDR, song_bass[step], 0x3400, 0);
+                spu_reverb_voice(spu_play(BASS_ADDR, song_bass[step], 0x3400, 0), 0);
                 if (step % 4 == 0)
                     pulse = 160;
             }
