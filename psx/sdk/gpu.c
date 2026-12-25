@@ -133,6 +133,22 @@ u32 *prim(int words)
     return p + 1;
 }
 
+u32 *prim_open(int words)
+{
+    return pk + words < pk_end ? pk : 0;
+}
+
+void prim_close(u32 *first, u32 *last, u32 *end)
+{
+    if (!last)
+        return;
+    *last |= 0x00FFFFFF;
+    if (pk_last)
+        *pk_last = (*pk_last & 0xFF000000) | ((u32)first & 0x00FFFFFF);
+    pk_last = last;
+    pk = end;
+}
+
 static u32 dummy[16];
 #define PRIM(n) (prim(n) ? pk_last + 1 : dummy)
 

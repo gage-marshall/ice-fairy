@@ -55,6 +55,16 @@ void sprite4(int x, int y, int w, int h, int vram_x, int vram_y, int clut_x, int
 int gpu_version(void);          /* 2: 208-pin GPU; 0: the old 160-pin one */
 
 u32 *prim(int words);           /* reserve a primitive in this frame's list */
+/* A node of the list should be at most 16 words (with its tag, 17): the DMA does not wait for room
+   in the GPU's 16-word FIFO within a node, and on the SCPH-5501 a 64-word node of sprites drew
+   nothing and a 252-word one drew garbage, then hung the GPU. Libgpu's largest primitive is 13 words. */
+
+/* For hand-written loops that make many nodes at once: prim_open gives the free space (room for at
+   least words), the caller writes nodes into it, each tag its size << 24 | the next node's address,
+   then prim_close links them into the list: first and last are the first and last tags, end the word
+   after the last node. last 0 means nothing was written. */
+u32 *prim_open(int words);
+void prim_close(u32 *first, u32 *last, u32 *end);
 /* Ordering tables: n buckets, drawn from ot[n-1] (far) down to ot[0] (near). ot_clear links the empty
    buckets by DMA channel 6 (OTC); prim_ot reserves a primitive in bucket z; ot_draw splices the table
    into this frame's list at this point, so prim() after it draws over the whole table. */
