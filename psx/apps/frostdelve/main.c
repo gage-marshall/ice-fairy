@@ -8,6 +8,10 @@
  *     Which faces those are depends only on the camera's block clamped to the unit's span, so moving
  *     re-picks just the units it moved within: a job queue does those, nearest first, within a
  *     scanline budget, while a stale unit keeps drawing its old pick.
+ *   - Units 12 blocks away and more use their faces greedily merged instead (up to 4 x 4 blocks of one
+ *     tile, repeated by the GPU's texture window): about a third fewer corners, so the view reaches 28
+ *     blocks at 30 fps. Near units keep one face per block: a merged face near the eye would warp, and
+ *     sort wrongly against what stands on it.
  *   - Every frame the units in range are culled against the view; the GTE projects the corners of the
  *     rest (RTPT, three at a time). Corners are in world units, so all share one transform.
  *   - Each face becomes a textured gouraud quad, shaded by its direction and faded by depth, sorted into
@@ -30,15 +34,18 @@
 #define WY      32
 #define BS      128                 /* a block, in GTE units (and world units) */
 #define SH      7                   /* log2(BS) */
-#define R       16                  /* view radius, blocks */
+#define R       28                  /* view radius, blocks */
 #define CHK     8                   /* chunk: 8 x 8 columns, full height */
 #define NCX     (WX / CHK)
 #define NCZ     (WZ / CHK)
 #define NCHUNK  (NCX * NCZ)
 #define NU      (NCHUNK * 4)        /* units, what is meshed and culled: a chunk's slices of 8 x 8 x 8 */
-#define UNIT_CAP 1024               /* faces a unit can hold */
-#define MAXC    8190                /* corners cached for all units (unit-local, padded to threes) */
-#define MAXF    6000                /* faces cached for all units */
+#define UNIT_CAP 512                /* faces a unit can hold (natural terrain: about 210 at most) */
+#define GCAP    256                 /* merged faces a unit can hold, for drawing it far away */
+#define MERGE   4                   /* a merged face: at most 4 x 4 blocks */
+#define LODD    12                  /* a unit this far (blocks, eye to its centre) draws merged faces */
+#define MAXC    24570               /* corners cached for all units (unit-local, padded to threes) */
+#define MAXF    12000               /* faces cached for all units */
 #define MAXP    4800                /* corners projected in a frame */
 #define BUDGET  60                  /* at most, scanlines a frame for refreshing units (of 526 at 30 fps) */
 #define FRAME_LINES 500             /* what a 30 fps frame may use, of 526, leaving some slack */
@@ -93,6 +100,15 @@ static unsigned char world[WY][WZ][WX];
 
 /* each unit's exposed faces, by direction: x & 7 | (z & 7) << 3 | y << 6 | tile << 11 */
 static unsigned short uface[NU][UNIT_CAP], ustart[NU][7];
+/* The same faces greedily merged (up to MERGE x MERGE of one tile in one plane), for units at LODD blocks and
+   beyond: far fewer faces and corners, each repeating its tile through the GPU's texture window. Only far,
+   where a merged face is small on screen: near, its affine warp shows, and its one depth for sorting is
+   wrong by up to two blocks (a block standing on it, a cave just under it). gstart[u][6] == 0xFFFF: too
+   many to hold, so the unit always draws its own faces. */
+static u32 gface[NU][GCAP];
+static unsigned short gstart[NU][7];
+static unsigned char ulod[NU];              /* what its current pick drew: 1 merged */
+static unsigned char uax[6] = { 2, 2, 0, 0, 0, 0 }, vax[6] = { 1, 1, 2, 2, 1, 1 };  /* a face's u, v axes */
 static int max_faces;
 static unsigned char col_h[WZ][WX];                 /* each column's first solid block from the top */
 static unsigned char chunk_deep[NCHUNK];            /* the deepest of those in a chunk and a block round it */
@@ -105,7 +121,7 @@ static unsigned char uhas[NU];
 static int ctail, ftail;
 static u32 cverts[MAXC * 2];
 static unsigned short fslot[MAXF][4];               /* the unit's own corner numbers */
-static unsigned char ftile[MAXF], fshade[MAXF];
+static unsigned char ftile[MAXF], fshade[MAXF], fwh[MAXF];    /* fwh: merged size, (w - 1) | (h - 1) << 4 */
 static unsigned short lstamp[9 * 9 * 9], lslot[9 * 9 * 9], lcur;
 
 static u32 psxy[MAXP + 16], psz[MAXP + 16];
@@ -120,6 +136,7 @@ static int camx, camy, camz, yaw, pitch;        /* the eye, world units; angles 
 static int px, py, pz, vy, on_ground;           /* the player's feet */
 static int view_fx, view_fy, view_fz, view_sy, view_cy;     /* this frame's view direction, 4096 long */
 static int n_inrange, n_drawn_units, n_stale, n_picked, n_projected, n_buried;
+static int stat_work;                           /* the last frame's work, scanlines (for the host) */
 
 
 /* ------------------------------------------------------------------------------------- the world */
@@ -236,6 +253,65 @@ static int solid(int x, int y, int z)            /* for walking: the world's edg
     return world[y][z][x] != AIR;
 }
 
+/* the merged faces of unit u, from its own faces (mesh_unit): per direction and layer, an 8 x 8 mask of
+   exposed tiles, covered greedily by rectangles (along a row, then down) */
+static void merge_unit(int u)
+{
+    static unsigned char mask[8][8][8];             /* layer, v, u: tile + 1 */
+    static unsigned char used[8];
+    int y0 = (u & 3) * 8, d, l, i, j, k, w, h, t, x, y, z, n = 0;
+    u32 f;
+    unsigned short *list = uface[u];
+
+    for (d = 0; d < 6; d++) {
+        gstart[u][d] = n;
+        for (i = 0; i < 128; i++)
+            ((u32 *)mask)[i] = 0;
+        for (l = 0; l < 8; l++)
+            used[l] = 0;
+        for (k = ustart[u][d]; k < ustart[u][d + 1]; k++) {
+            f = list[k];
+            x = f & 7; z = f >> 3 & 7; y = (f >> 6 & 31) - y0;
+            if (d < 2) { l = x; i = z; j = y; }
+            else if (d < 4) { l = y; i = x; j = z; }
+            else { l = z; i = x; j = y; }
+            mask[l][j][i] = 1 + (f >> 11 & 15);
+            used[l] = 1;
+        }
+        for (l = 0; l < 8; l++) {
+            if (!used[l])
+                continue;
+            for (j = 0; j < 8; j++)
+                for (i = 0; i < 8; i++) {
+                    t = mask[l][j][i];
+                    if (!t)
+                        continue;
+                    for (w = 1; i + w < 8 && w < MERGE && mask[l][j][i + w] == t; w++)
+                        ;
+                    for (h = 1; j + h < 8 && h < MERGE; h++) {
+                        for (k = 0; k < w && mask[l][j + h][i + k] == t; k++)
+                            ;
+                        if (k < w)
+                            break;
+                    }
+                    for (y = 0; y < h; y++)
+                        for (x = 0; x < w; x++)
+                            mask[l][j + y][i + x] = 0;
+                    if (n >= GCAP) {
+                        gstart[u][6] = 0xFFFF;
+                        return;
+                    }
+                    if (d < 2) { x = l; z = i; y = j; }
+                    else if (d < 4) { y = l; x = i; z = j; }
+                    else { z = l; x = i; y = j; }
+                    gface[u][n++] = x | z << 3 | (y0 + y) << 6 | (u32)(t - 1) << 11 | (u32)(w - 1) << 15 |
+                                    (u32)(h - 1) << 17;
+                }
+        }
+    }
+    gstart[u][6] = n;
+}
+
 static void mesh_unit(int u)
 {
     int c = u >> 2, y0 = (u & 3) * 8, x0 = (c % NCX) * CHK, z0 = (c / NCX) * CHK, d, x, y, z, b, n = 0;
@@ -258,6 +334,7 @@ static void mesh_unit(int u)
     ustart[u][6] = n < UNIT_CAP ? n : UNIT_CAP;
     if (n > max_faces)
         max_faces = n;
+    merge_unit(u);
 }
 
 static void column(int x, int z)
@@ -298,6 +375,7 @@ static void mesh_all(void)
 }
 
 static int pick(int u);
+static int want_lod(int u);
 
 static void remesh(int x, int y, int z)
 {
@@ -477,6 +555,7 @@ static void compact(void)
                 fslot[f + j][k] = fslot[ufs[u] + j][k];
             ftile[f + j] = ftile[ufs[u] + j];
             fshade[f + j] = fshade[ufs[u] + j];
+            fwh[f + j] = fwh[ufs[u] + j];
         }
         ucs[u] = c; ufs[u] = f;
         c += ucn[u]; f += ufn[u];
@@ -491,10 +570,12 @@ static int pick(int u)
     int c = u >> 2, x0 = (c % NCX) * CHK, z0 = (c / NCX) * CHK, y0 = (u & 3) * 8;
     int kx = clampi(camx >> SH, x0 - 1, x0 + CHK), ky = clampi(camy >> SH, y0 - 1, y0 + 8);
     int kz = clampi(camz >> SH, z0 - 1, z0 + CHK);
-    int d, i, k, x, y, z, li, nf, nc, cs, fs, tries;
-    unsigned short f, *list = uface[u];
+    int d, i, k, x, y, z, li, nf, nc, cs, fs, tries, lod = want_lod(u), w, h, sc[3];
+    u32 f;
+    unsigned short *start = lod ? gstart[u] : ustart[u];
 
     ukey[u][0] = kx; ukey[u][1] = ky; ukey[u][2] = kz;
+    ulod[u] = lod;
     uhas[u] = 0;                                    /* its old pick is garbage now */
     for (tries = 0; tries < 2; tries++) {
         new_stamp();
@@ -504,9 +585,11 @@ static int pick(int u)
             if ((d == 0 && kx >= x0 + CHK - 1) || (d == 1 && kx <= x0) || (d == 2 && ky >= y0 + 7) ||
                 (d == 3 && ky <= y0) || (d == 4 && kz >= z0 + CHK - 1) || (d == 5 && kz <= z0))
                 continue;
-            for (i = ustart[u][d]; i < ustart[u][d + 1]; i++) {
-                f = list[i];
+            for (i = start[d]; i < start[d + 1]; i++) {
+                f = lod ? gface[u][i] : uface[u][i];
                 x = f & 7; z = (f >> 3) & 7; y = ((f >> 6) & 31) - y0;
+                w = lod ? (f >> 15 & 3) + 1 : 1;
+                h = lod ? (f >> 17 & 3) + 1 : 1;
                 switch (d) {                        /* facing the camera? */
                 case 0: if (kx >= x0 + x) continue; break;
                 case 1: if (kx <= x0 + x) continue; break;
@@ -517,8 +600,12 @@ static int pick(int u)
                 }
                 if (fs + nf >= MAXF)
                     goto full;
+                sc[0] = sc[1] = sc[2] = 1;
+                sc[uax[d]] = w;
+                sc[vax[d]] = h;
                 for (k = 0; k < 4; k++) {
-                    int lx = x + corner_off[d][k][0], ly = y + corner_off[d][k][1], lz = z + corner_off[d][k][2];
+                    int lx = x + corner_off[d][k][0] * sc[0], ly = y + corner_off[d][k][1] * sc[1];
+                    int lz = z + corner_off[d][k][2] * sc[2];
                     li = (ly * 9 + lz) * 9 + lx;
                     if (lstamp[li] != lcur) {
                         if (cs + nc >= MAXC - 12)       /* the outline keeps the last 9 */
@@ -533,6 +620,7 @@ static int pick(int u)
                 }
                 ftile[fs + nf] = (f >> 11) & 15;
                 fshade[fs + nf] = dir_class[d];
+                fwh[fs + nf] = (w - 1) | (h - 1) << 4;
                 nf++;
             }
         }
@@ -552,11 +640,26 @@ static int pick(int u)
     return 0;                                       /* even a compacted arena has no room: not drawn */
 }
 
+/* merged faces for unit u? From LODD blocks (eye to centre, the largest axis); a unit already merged keeps
+   them down to LODD - 1, so one at the boundary does not flip back and forth. */
+static int want_lod(int u)
+{
+    int c = u >> 2, dx = (camx >> SH) - (c % NCX) * CHK - 4, dz = (camz >> SH) - (c / NCX) * CHK - 4;
+    int dy = (camy >> SH) - (u & 3) * 8 - 4, m;
+
+    if (gstart[u][6] == 0xFFFF)
+        return 0;
+    dx = dx < 0 ? -dx : dx; dz = dz < 0 ? -dz : dz; dy = dy < 0 ? -dy : dy;
+    m = dx > dz ? dx : dz;
+    m = m > dy ? m : dy;
+    return m >= (uhas[u] && ulod[u] ? LODD - 1 : LODD);
+}
+
 static int stale(int u)
 {
     int c = u >> 2, x0 = (c % NCX) * CHK, z0 = (c / NCX) * CHK, y0 = (u & 3) * 8;
 
-    return !uhas[u] || ukey[u][0] != clampi(camx >> SH, x0 - 1, x0 + CHK) ||
+    return !uhas[u] || ulod[u] != want_lod(u) || ukey[u][0] != clampi(camx >> SH, x0 - 1, x0 + CHK) ||
            ukey[u][1] != clampi(camy >> SH, y0 - 1, y0 + 8) || ukey[u][2] != clampi(camz >> SH, z0 - 1, z0 + CHK);
 }
 
@@ -753,6 +856,14 @@ static int fix(u32 *xy, u32 *z, u32 *v)
     return *z != 0;
 }
 
+/* a screen position a pixel further from (cx, cy) on each axis */
+static u32 outward(u32 v, int cx, int cy)
+{
+    int x = SX(v), y = SY(v);
+
+    return VXY(x + (x > cx) - (x < cx), y + (y > cy) - (y < cy));
+}
+
 /* draw a unit's picked faces; their corners are projected at psxy[base] on */
 static int emit(u32 *ot, int u, int base, int tx, int ty, int tz)
 {
@@ -790,9 +901,32 @@ static int emit(u32 *ot, int u, int base, int tx, int ty, int tz)
                 zi = (za + zb + zc + zd) >> 4;
                 if (zi >= OT_N)
                     zi = OT_N - 1;
-                p = prim_ot(ot, zi, 12);
                 t = ftile[i];
                 cl = colt[fshade[i]];
+                if (fwh[i]) {                       /* merged: repeat the tile through the texture window */
+                    int u1 = (fwh[i] & 15) * 16 + 15, v1 = (fwh[i] >> 4) * 16 + 15;
+                    int cx = (SX(a) + SX(b) + SX(c) + SX(d)) >> 2, cy = (SY(a) + SY(b) + SY(c) + SY(d)) >> 2;
+                    a = outward(a, cx, cy); b = outward(b, cx, cy);     /* a pixel larger: its long edges */
+                    c = outward(c, cx, cy); d = outward(d, cx, cy);     /* cover the cracks (T-junctions) */
+                    p = prim_ot(ot, zi, 14);
+                    p[0] = 0xE2000000 | 30 | 30 << 5 | (u32)(t * 2) << 10;   /* u, v mod 16, + the tile's */
+                    p[1] = 0x3C000000 | cl[za >> 3];
+                    p[2] = a;
+                    p[3] = (u32)((CLUT_X / 16 + t) | CLUT_Y << 6) << 16;
+                    p[4] = cl[zb >> 3];
+                    p[5] = b;
+                    p[6] = (u32)TPAGE << 16 | u1;
+                    p[7] = cl[zc >> 3];
+                    p[8] = c;
+                    p[9] = v1 << 8;
+                    p[10] = cl[zd >> 3];
+                    p[11] = d;
+                    p[12] = v1 << 8 | u1;
+                    p[13] = 0xE2000000;             /* window off again for everything else */
+                    drawn++;
+                    continue;
+                }
+                p = prim_ot(ot, zi, 12);
                 p[0] = 0x3C000000 | cl[za >> 3];
                 p[1] = a;
                 p[2] = (u32)((CLUT_X / 16 + t) | CLUT_Y << 6) << 16 | t * 16;
@@ -1253,6 +1387,7 @@ int main(void)
         if (frame_count % 150 == 0)
             save_player();
         work = ((HBLANKS() - t0) & 0xFFFF) - (int)((t1 - t0) & 0xFFFF);   /* all but the refresh */
+        stat_work = work;
         frame_end();
     }
     return 0;
