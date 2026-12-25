@@ -208,6 +208,10 @@ def main():
     ap.add_argument("--xafile", action="append", default=[],
                     help="interleaved XA file NAME=path: 2336-byte records (subheader x2, 2328 bytes), "
                          "e.g. from mkstr.py; Form 2 records keep 2324 bytes, Form 1 records 2048")
+    ap.add_argument("--pad-to", type=int, default=0, metavar="SECTORS",
+                    help="add DUMMY.BIN, placed last on the disc, so the image has at least this many sectors "
+                         "(as retail discs pad). Untested as a fix: on a SCPH-5501 both 50-minute padded CD-Rs, "
+                         "one sector repeated, failed at spin-up, while the same disc unpadded read fine")
     args = ap.parse_args()
     t = time.gmtime()
 
@@ -263,9 +267,28 @@ def main():
     def nsect(n):
         return len(xa[n]) if n in xa else max(1, (len(files[n]) + 2047) // 2048)
 
-    for n in names:
+    PAD = "DUMMY.BIN"
+    if args.pad_to:
+        assert PAD not in files, f"--pad-to adds its own {PAD}"
+        names = sorted(names + [PAD])
+        files[PAD] = b""
+    # Where files sit on the disc (the directory stays sorted): SYSTEM.CNF and the EXE first, right after
+    # the root, as retail discs have them (sectors 23/24 on SotN and Spyro 2), so booting needs only short
+    # seeks at the hub; then plain files, then streams, then the padding. Sony's developer guide says to
+    # avoid seeking in a disc's last three minutes: with MAIN.EXE behind a 67 MB stream, in the last minute
+    # of a 7-minute CD-R, a SCPH-5501 failed every seek to it.
+    first = ["SYSTEM.CNF", args.exe_name]
+    order = first + [n for n in names if n not in first and n not in xa and n != PAD] \
+        + [n for n in names if n in xa] + ([PAD] if args.pad_to else [])
+    for n in order:
         layout[n] = lba
-        lba += nsect(n)
+        if n != PAD:
+            lba += nsect(n)
+    if args.pad_to:
+        pad = max(1, args.pad_to - 150 - lba)
+        files[PAD] = (b"DUMMY: pads the disc out, as retail discs do; a short CD-R does not read in a PlayStation drive.\n"
+                      * 21).ljust(2048, b" ") * pad
+        lba += pad
     total = lba
 
     root = dir_record(b"\0", ROOT, 2048, True, t) + dir_record(b"\1", ROOT, 2048, True, t)
@@ -277,7 +300,7 @@ def main():
                         root.ljust(2048, b"\0")]
     submodes = [0x08] * 16 + [0x09, 0x89, 0x89, 0x89, 0x89]
     subs = {}
-    for n in names:
+    for n in order:
         if n in xa:
             for rec in xa[n]:
                 subs[len(sectors)] = rec[:4]
@@ -299,7 +322,7 @@ def main():
     cue = os.path.splitext(args.out)[0] + ".cue"
     with open(cue, "w") as f:
         f.write(f'FILE "{os.path.basename(args.out)}" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n')
-    print(f"{args.out}: {len(sectors)} sectors, files {', '.join(f'{n}@{layout[n]}' for n in names)}")
+    print(f"{args.out}: {len(sectors)} sectors, files {', '.join(f'{n}@{layout[n]}' for n in order)}")
     print(f"{cue}")
 
 

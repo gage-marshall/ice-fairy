@@ -70,4 +70,6 @@ EXTRA=""
 if [ -f $BA.str ]; then
     EXTRA="--xafile BADAPPLE.STR=$BA.str --file BADAPPLE.IDX=$BA.idx --credits assets/credits/badapple.txt"
 fi
+# No --pad-to: on a SCPH-5501 both 50-minute padded burns failed at spin-up, while the same files unpadded,
+# with the boot files at the hub, read flawlessly (2026-12-24).
 python3 tools/disc/mkdisc.py build/disc/perfect.bin --exe $O/menu.exe --volume CIRNO_PERFECT $EXTRA

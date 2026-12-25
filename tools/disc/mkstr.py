@@ -37,7 +37,7 @@ LATENCY = 12                   # sectors between an XA sector arriving and its s
 RING = 128                     # the player's ring of data sectors
 PAYLOAD = 2044                 # each data sector: u32 (0xBA000000 | data index), then frame bytes
 SECTOR_MAGIC = 0xBA000000
-DATA_SUB = bytes([1, 0, 0x08, 0])          # file 1, channel 0, data
+DATA_SUB = bytes([1, 0, 0x48, 0])          # file 1, channel 0, realtime | data (as retail STR video)
 AUDIO_SUB = bytes([1, 0, 0x64, 0x01])      # realtime | form 2 | audio; stereo 37.8 kHz 4-bit
 
 

@@ -37,6 +37,7 @@ typedef unsigned long u32;
 #define I_STAT  (*(volatile u32 *)0x1F801070)
 
 #define SECT    ((u8 *)0x801FD000)      /* one 2 KB sector, after the loader, below the stack top 0x801FFF00 */
+#define RAW     ((u8 *)0x801FD800)      /* one whole sector as the drive sends it: header, subheader, 2048 data (0x924 bytes) */
 
 extern void SetConf(u32 evcb, u32 tcb, u32 stack);
 
@@ -95,11 +96,17 @@ static int bcd(u32 n)
     return (n / 10) << 4 | (n % 10);
 }
 
-/* Read n sectors to dst (word aligned) with ReadN; 0 on success. */
-static int read_sectors(u32 lba, u32 n, u8 *dst)
+/*
+ * Read n sectors to dst (word aligned) with ReadN; 0 on success. The mode asks for whole sectors (0x924
+ * bytes from the header on) so that each one's address can be checked: after a Pause a real drive still
+ * holds a sector or two from the last read, and the next ReadN's first INT1 can hand one of those over
+ * (Redux never does). Sectors that are not the one expected next are drained and dropped.
+ */
+static int read_once(u32 lba, u32 n, u8 *dst)
 {
     u8 p[3];
-    int f;
+    int f, wait, stale = 0;
+    u32 *s, *d, k;
 
     lba += 150;
     p[0] = bcd(lba / 4500);
@@ -107,27 +114,78 @@ static int read_sectors(u32 lba, u32 n, u8 *dst)
     p[2] = bcd(lba % 75);
     if (cmd(0x02, p, 3) != 3 || cmd(0x06, 0, 0) != 3)  /* Setloc, ReadN */
         return -1;
-    while (n != 0) {
-        if (wait_irq() != 1)
+    while (n != 0 && stale < 16) {
+        /* wait_irq() gives up after well under a second on hardware, and the first sector can take longer:
+           the drive seeks, and may still be spinning up to double speed. Allow ~5 s for it. */
+        for (wait = 0; (f = wait_irq()) == 0 && wait < 10; wait++)
+            ;
+        if (f != 1)
             break;
         CD_STAT = 0;
         CD_REG3 = 0x80;                 /* want data */
         while (!(CD_STAT & 0x40))
             ;
+        /* the bus timing the kernel sets before every CD DMA (boot leaves 0x20843 and 0x31125): without
+           the recovery period a real drive's data FIFO drops or repeats bytes; Redux does not model it */
+        *(volatile u32 *)0x1F801018 = 0x00020943;  /* CD-ROM delay */
+        *(volatile u32 *)0x1F801020 = 0x0000132C;  /* COM_DELAY */
         DPCR |= 0x00008000;             /* DMA 3 on */
-        D3_MADR = (u32)dst;
-        D3_BCR = (1 << 16) | 512;
+        D3_MADR = (u32)RAW;
+        D3_BCR = (1 << 16) | (0x924 / 4);
         D3_CHCR = 0x11000000;
         while (D3_CHCR & 0x01000000)
             ;
         CD_REG3 = 0x00;
+        if (RAW[0] != p[0] || RAW[1] != p[1] || RAW[2] != p[2]) {
+            stale++;
+            continue;
+        }
+        s = (u32 *)(RAW + 12);
+        d = (u32 *)dst;
+        for (k = 0; k < 512; k++)
+            d[k] = s[k];
         dst += 2048;
         n--;
+        lba++;
+        p[0] = bcd(lba / 4500);
+        p[1] = bcd(lba / 75 % 60);
+        p[2] = bcd(lba % 75);
     }
     f = cmd(0x09, 0, 0);                /* Pause: INT3, then INT2 after any INT1s still queued */
     while (f != 2 && f != 0)
         f = wait_irq();
     return n == 0 ? 0 : -1;
+}
+
+/* A real drive now and then answers the first ReadN after a spin-up with INT2 and no data: try again. */
+static int read_sectors(u32 lba, u32 n, u8 *dst)
+{
+    int t;
+
+    for (t = 0; t < 3; t++)
+        if (read_once(lba, n, dst) == 0)
+            return 0;
+    return -1;
+}
+
+/*
+ * Clear the drive's "shell open" latch (stat bit 4): it is set when the lid opens and stays set until a
+ * GetStat after the lid has closed, and until then GetID and ReadN are refused. The BIOS sends GetStat at
+ * boot; after a disc swap under the monitor nobody had (Redux never sets the latch). 0 once it is clear,
+ * -1 if the lid really is open.
+ */
+static int lid_closed(void)
+{
+    int tries;
+    long d;
+
+    for (tries = 0; tries < 10; tries++) {
+        if (cmd(0x01, 0, 0) == 3 && !(resp[0] & 0x10))
+            return 0;
+        for (d = 0; d < 200000; d++)
+            ;
+    }
+    return -1;
 }
 
 /* Wait for the region verdict: 2 licensed, 5 not, 0 no disc or never decided. */
@@ -136,13 +194,15 @@ static int getid(void)
     int tries, f;
     long d;
 
-    for (tries = 0; tries < 20; tries++) {
+    for (tries = 0; tries < 400; tries++) {         /* ~50 ms each on hardware: the drive restarts its spin-up and region check on every console reset, and takes seconds */
         if (cmd(0x1A, 0, 0) == 3) {
             f = wait_irq();
             if (f == 2)
                 return 2;
             if (f == 5 && resp_n >= 8)
                 return resp[1] & 0x40 ? 0 : 5;  /* missing disc, or a disc that failed the check */
+        } else if (resp[0] & 0x10) {
+            lid_closed();                       /* the latch came back (lid opened again): clear it */
         }
         for (d = 0; d < 1000000; d++)   /* not decided yet: the drive is still spinning up or reading */
             ;
@@ -266,19 +326,24 @@ static u32 hex(u8 *p, u32 dflt)
 long discboot(u32 *pc, u32 *sp, u32 *gp)
 {
     static char *area[3] = { "of America", "(Europe)", "Inc." };
-    u8 mode = 0x80;                     /* double speed, 2048-byte sectors */
+    u8 mode = 0xA0;                     /* double speed, whole sectors (read_sectors checks each header) */
     u32 lba, size, tcb, evcb, stack, taddr, tsize, baddr, bsize, *h;
     u8 *p, *q;
     int i;
 
+    if (lid_closed())
+        return MON_E_DISC;
     cmd(0x0A, 0, 0);                    /* Init: INT3, then INT2 */
     wait_irq();
+    i = getid();
+    if (i == 0)
+        return MON_E_DISC;
+    /* Setmode only now: Init sets mode 20h (whole sectors) when it completes, which on a real
+       drive is after the spin-up, seconds after its INT3. A Setmode sent before that is undone,
+       and ReadN then delivers each sector from its header on. GetID's verdict comes after it. */
     if (cmd(0x0E, &mode, 1) != 3)
         return MON_E_DISC;
-    switch (getid()) {
-    case 0:
-        return MON_E_DISC;
-    case 5:                             /* the shell would stop here */
+    if (i == 5) {                       /* the shell would stop here */
         for (i = 0; i < 3; i++) {
             unlock(area[i]);
             if (read_sectors(16, 1, SECT) == 0)
@@ -286,7 +351,6 @@ long discboot(u32 *pc, u32 *sp, u32 *gp)
         }
         if (i == 3)
             return MON_E_LOCKED;
-        break;
     }
 
     if (read_sectors(16, 1, SECT) || SECT[1] != 'C')    /* the primary volume descriptor, "CD001" */
