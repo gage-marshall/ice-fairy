@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the PSX-side code with newscc (Sony NEWS-OS 4.2.1R MIPS compilers 2.11, the BIOS's own compiler).
-#   NEWSCC=<prefix>  (default: ~/scph5501/build/newscc)
+#   NEWSCC=<prefix>  (default: build/newscc; see psx/sdk/build.sh for where it comes from)
 # Outputs in build/psx/: stage0.bin (the 2 KB boot image) and mon0.bin (payload, loaded at 0x8000C160).
 set -e
 cd "$(dirname "$0")/.."

@@ -1,10 +1,25 @@
 # Building the SDK and apps: shell functions, sourced by psx/build.sh and tools/psxapp.py.
-# Run from the repository root. NEWSCC=<prefix> overrides the compiler location.
+# Run from the repository root.
+#
+# The compiler: newscc (NEWS-OS 4.2.1R's MIPS compilers 2.11, recompiled to native), an install prefix
+# at build/newscc: a prebuilt one (NEWSCC=<prefix>, or build/newscc made a link to one), or built here
+# by the newscc submodule from the NEWS-OS disc's CC.211 (and optional MAN) placed in ref/newsos/.
 #
 #   sdk_build         build/psx/libpsx.a (+ sdk/crt0.o): gpu pad spu cd gte mat sys host and the BIOS calls
 #   app_build NAME    psx/apps/NAME/*.c *.s -> build/psx/NAME.exe; its assets.py, if any, writes
 #                     build/psx/gen/NAME/assets.h first
-N=${NEWSCC:-$HOME/scph5501/build/newscc}
+N=${NEWSCC:-build/newscc}
+if [ ! -x "$N/usr/bin/cc2.11" ]; then
+    if [ -z "$NEWSCC" ] && [ -f ref/newsos/CC.211 ] && [ -f newscc/mkdist.py ]; then
+        echo "building newscc from ref/newsos/CC.211 into build/newscc" >&2
+        python3 newscc/mkdist.py --cc ref/newsos/CC.211 $([ -f ref/newsos/MAN ] && echo --man ref/newsos/MAN) \
+            --out build/newscc >&2 || exit 1
+    else
+        echo "no newscc at $N: set NEWSCC to a prefix (github.com/gage-marshall/newscc/releases), or put" >&2
+        echo "the NEWS-OS 4.2.1R disc's CC.211 in ref/newsos/ (and git submodule update --init)" >&2
+        exit 1
+    fi
+fi
 CC="env NEWSCC_TIME=0 $N/usr/bin/cc2.11 -c -EL -G 0 -Ipsx/include"
 LD="env NEWSCC_TIME=0 $N/usr/bin/ld2.11 -N"
 O=build/psx

@@ -3,6 +3,9 @@ build/
 __pycache__/
 .venv/
 
+# the NEWS-OS disc's packages, for building newscc (Sony's: never commit them)
+ref/
+
 # fetched or cloned by the build scripts
 fw/.toolchain/
 emu/pcsx-redux/
