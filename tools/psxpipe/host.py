@@ -175,8 +175,9 @@ class Psx:
                         self._hc_thread = threading.Thread(target=self._hc_loop, daemon=True)
                         self._hc_thread.start()
                     continue
-                self.last_stop = stop
-                self.stops.append(stop)
+                if vals[0] != 5:                            # a REGS reply is an answer, not a stop
+                    self.last_stop = stop
+                    self.stops.append(stop)
             self._msgs.append((typ, tag, payload))
 
     def wait(self, cond, timeout):
@@ -398,21 +399,48 @@ class Psx:
             self._cv.notify_all()
 
     def _hostcall(self, stop, payload):
+        """Serve a host call, if it is one. The link drops a reply now and then, so each step is retried; no
+        step is done twice: a read that failed puts its file position back, a write happens only after its
+        data has arrived, and setting v0 or continuing again is harmless."""
         r = stop.regs
         pc = r["epc"]
         if r["cause"] >> 31:
             return False
-        if pc not in self._hc_pcs:
-            if struct.unpack("<I", self.peek(pc, 4))[0] != HOSTCALL:
-                return False
-            self._hc_pcs.add(pc)
+        for attempt in range(4):
+            try:
+                if pc not in self._hc_pcs:
+                    if struct.unpack("<I", self.peek(pc, 4))[0] != HOSTCALL:
+                        return False
+                    self._hc_pcs.add(pc)
+                break
+            except (PsxError, LinkError):
+                if attempt == 3:
+                    raise
         t0 = time.time()
-        try:
-            v = self._hc_serve(r["a0"], r["a1"], r["a2"], r["a3"])
-        except OSError:
-            v = -1
+        for attempt in range(4):
+            try:
+                v = self._hc_serve(r["a0"], r["a1"], r["a2"], r["a3"])
+                break
+            except OSError:
+                v = -1
+                break
+            except (PsxError, LinkError):
+                if attempt == 3:
+                    v = -1                          # give the program an error rather than leave it stopped
         if v < 0:
             self.hostcalls["errors"] += 1
+        for attempt in range(4):
+            try:
+                self._hc_finish(stop, payload, v)
+                break
+            except (PsxError, LinkError):
+                if attempt == 3:
+                    raise
+        self.hostcalls["calls"] += 1
+        self.hostcalls["seconds"] += time.time() - t0
+        return True
+
+    def _hc_finish(self, stop, payload, v):
         with self._hc_lock:
             if self._halt_tag:                      # halted meanwhile: stay stopped, after the call, as its answer
                 self.call(MON_SETREG, struct.pack("<II", REG_NAMES.index("v0"), v & 0xFFFFFFFF))
@@ -420,11 +448,15 @@ class Psx:
             else:
                 tags = (self.send(MON_SETREG, struct.pack("<II", REG_NAMES.index("v0"), v & 0xFFFFFFFF)),
                         self.send(MON_CONT))        # back to back: the monitor takes both in one pass
-                for tag in tags:
-                    self.take(lambda m: m[1] == tag and m[0] == MON_ACK, 5)
-        self.hostcalls["calls"] += 1
-        self.hostcalls["seconds"] += time.time() - t0
-        return True
+                try:
+                    for tag in tags:
+                        self.take(lambda m: m[1] == tag and m[0] == MON_ACK, 5)
+                except PsxError:
+                    # A reply lost, or a request? Only resend if still stopped at this break: setting v0 once
+                    # the program runs on would write the frame of whatever interrupt answers.
+                    st = self.regs().regs
+                    if (st["cause"] >> 2) & 31 == 9 and st["epc"] == stop.regs["epc"]:
+                        raise
 
     def _hc_path(self, addr):
         name = self.peek(addr, 128).split(b"\0")[0].decode("ascii", "replace")
@@ -454,8 +486,13 @@ class Psx:
             self._hc_files.pop(a).close()
             return 0
         if op == HC_READ:
+            pos = f.tell()
             data = f.read(max(0, sign(c)))
-            self._hc_poke(b, data)
+            try:
+                self._hc_poke(b, data)
+            except (PsxError, LinkError):
+                f.seek(pos)                         # retried: read the same bytes again
+                raise
             self.hostcalls["read"] += len(data)
             return len(data)
         if op == HC_WRITE:
@@ -595,8 +632,10 @@ class Psx:
         self.call(MON_CONT)
 
     def regs(self):
-        self.call(MON_REGS, expect=MON_STOP)
-        return self.last_stop
+        """The stopped program's registers (or, while it runs, those of the interrupt that answered)."""
+        _, body = self.call(MON_REGS, expect=MON_STOP)
+        vals = struct.unpack("<" + "I" * (len(body) // 4), body)
+        return Stop(vals[0], vals[1:])
 
     def set_reg(self, name, value):
         idx = REG_NAMES.index(name)
