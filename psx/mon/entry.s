@@ -161,13 +161,16 @@ mon_jump:
 	.end	mon_jump
 
 /* void mon_enable_irqs(void): SR |= IEc | IM2, so the program runs with hardware interrupts on and the
-   monitor gets its look at every interrupt. The takeover happens while the BIOS still has them off. */
+   monitor gets its look at every interrupt. The takeover happens while the BIOS still has them off.
+   Also CU2: a disc boot passes through the shell's intro, which turns the GTE on (fx_init_gte) and leaves
+   it on, so games may use it without InitGeom; the takeover comes before the shell, so set it here. */
 	.globl	mon_enable_irqs
 	.ent	mon_enable_irqs
 mon_enable_irqs:
 	mfc0	t0, $12
-	nop
+	lui	t1, 0x4000
 	ori	t0, t0, 0x0401
+	or	t0, t0, t1
 	mtc0	t0, $12
 	j	ra
 	nop
