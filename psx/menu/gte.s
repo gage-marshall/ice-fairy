@@ -9,18 +9,7 @@
 	.set	noreorder
 	.text
 
-/* void gte_on(void): SR.CU2, so COP2 instructions are allowed */
-	.globl	gte_on
-	.ent	gte_on
-gte_on:
-	mfc0	t0, $12
-	lui	t1, 0x4000
-	or	t0, t0, t1
-	mtc0	t0, $12
-	nop
-	j	ra
-	nop
-	.end	gte_on
+/* gte_on: in the SDK (psx/sdk/gte.s) */
 
 /* identity rotation (1.0 = 0x1000), zero translation; uses t0 */
 	.ent	identity

@@ -3,6 +3,7 @@
  * (texture page 10, 4bpp), its CLUT at (640,480).
  */
 #include "gpu.h"
+#include "sys.h"
 #include "font_data.h"
 
 #define GP0     (*(volatile u32 *)0x1F801810)
@@ -81,7 +82,8 @@ void gpu_init(void)
         boot_imask = I_MASK;                /* for handing the machine back (reboot.c) */
         imask_saved = 1;
     }
-    I_MASK = 0;                             /* the BIOS's handlers stay out: we poll */
+    I_MASK = monitor_present() ? 0x400 : 0; /* the BIOS's handlers stay out: we poll. Under the monitor
+                                               keep its IRQ10, so the host can still halt us */
     I_STAT = 0;
     DPCR |= 0x00000800;                     /* DMA channel 2 (GPU) on */
     GP1 = 0x00000000;                       /* reset */

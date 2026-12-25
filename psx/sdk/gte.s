@@ -1,6 +1,6 @@
 /*
- * GTE (COP2) routines for Ice Knot (psx/fx/main.c): load the matrices, then project and light whole vertex
- * arrays three at a time (RTPT, NCCT). The 2.11 assembler has no GTE mnemonics, so the coprocessor
+ * GTE (COP2) routines (gte.h): load the matrices, then project and light whole vertex arrays three at a
+ * time (RTPT, NCCT). The 2.11 assembler has no GTE mnemonics, so the coprocessor
  * instructions are literal words with the mnemonic alongside. Reading a GTE register (mfc2, swc2) waits for
  * the command in flight; mfc2 has a load delay slot; a command needs a nop after the lwc2 that feeds it.
  */
@@ -8,10 +8,10 @@
 	.set	noreorder
 	.text
 
-/* void fx_gte_on(void): SR.CU2, so COP2 instructions are allowed */
-	.globl	fx_gte_on
-	.ent	fx_gte_on
-fx_gte_on:
+/* void gte_on(void): SR.CU2, so COP2 instructions are allowed */
+	.globl	gte_on
+	.ent	gte_on
+gte_on:
 	mfc0	t0, $12
 	lui	t1, 0x4000
 	or	t0, t0, t1
@@ -19,7 +19,7 @@ fx_gte_on:
 	nop
 	j	ra
 	nop
-	.end	fx_gte_on
+	.end	gte_on
 
 /* void gte_set_rt(u32 m[5], int tx, int ty, int tz): rotation (R11|R12<<16, R13|R21<<16, R22|R23<<16,
    R31|R32<<16, R33; 1.0 = 0x1000) and translation */

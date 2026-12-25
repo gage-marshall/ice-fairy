@@ -11,4 +11,7 @@ int spu_play(u32 addr, int pitch, int vol, int pan);    /* returns the voice it 
    (0..0x7FFF). spu_reverb_voice sends one voice to it or not. */
 void spu_reverb(unsigned short *preset, u32 size, int vol);
 void spu_reverb_voice(int v, int on);
+/* Sony's "Hall" preset (psx-spx, SPU Reverb Examples): spu_reverb(spu_hall, SPU_HALL_SIZE, 0x3800) */
+extern unsigned short spu_hall[32];
+#define SPU_HALL_SIZE 0xADE0
 void spu_stop_all(void);

@@ -4,10 +4,7 @@
 # Outputs in build/psx/: stage0.bin (the 2 KB boot image) and mon0.bin (payload, loaded at 0x8000C160).
 set -e
 cd "$(dirname "$0")/.."
-N=${NEWSCC:-$HOME/scph5501/build/newscc}
-CC="env NEWSCC_TIME=0 $N/usr/bin/cc2.11 -c -EL -G 0 -Ipsx/include"
-LD="env NEWSCC_TIME=0 $N/usr/bin/ld2.11 -N"
-O=build/psx
+. psx/sdk/build.sh                  # N, CC, LD, O and the SDK/app build functions
 mkdir -p $O $O/gen
 
 # stage 0: runs in place from the window, linked at 0xBF000000, at most 2 KB
@@ -54,23 +51,22 @@ $CC -O2 -o $O/demo.o psx/demo/main.c
 $LD -T 80010000 -e _start -o $O/demo.out $O/crt0.o $O/demo.o $O/bios.o
 python3 tools/mkexe.py $O/demo.out $O/demo.exe
 
-# Cirno's Perfect Boot Disc: the menu (PS-X EXE) and its disc image
-python3 tools/mkfont.py $O/gen/font_data.h
-python3 tools/mkfrogs.py $O/gen/frogs_data.h
-for f in main gpu pad cd badapple license report bounce reboot spu save frogs mathclass; do
-    $CC -O2 -I$O/gen -o $O/menu_$f.o psx/menu/$f.c
+# the SDK (psx/sdk -> build/psx/libpsx.a) and every app in psx/apps (-> build/psx/NAME.exe)
+sdk_build
+for d in psx/apps/*/; do
+    app_build $(basename $d)
 done
-$LD -T 80010000 -e _start -o $O/menu.out $O/crt0.o $O/menu_main.o $O/menu_gpu.o $O/menu_pad.o \
-    $O/menu_cd.o $O/menu_badapple.o $O/menu_license.o $O/menu_report.o $O/menu_bounce.o $O/menu_reboot.o $O/menu_spu.o $O/menu_save.o $O/menu_frogs.o $O/menu_mathclass.o $O/gte.o $O/bios.o
-python3 tools/mkexe.py $O/menu.out $O/menu.exe
 
-# Ice Knot: a GTE + SPU demo (psx/fx), built from the menu's GPU, pad and SPU runtime
-python3 tools/mkfx.py $O/gen/fx_data.h
-$CC -O2 -Ipsx/menu -I$O/gen -o $O/fx_main.o psx/fx/main.c
-$CC -o $O/fx_gte3d.o psx/fx/gte3d.s
-$LD -T 80010000 -e _start -o $O/fx.out $O/crt0.o $O/fx_main.o $O/menu_gpu.o $O/menu_pad.o $O/menu_spu.o \
-    $O/fx_gte3d.o $O/bios.o
-python3 tools/mkexe.py $O/fx.out $O/fx.exe
+# Cirno's Perfect Boot Disc: the menu (PS-X EXE, on the SDK) and its disc image
+python3 tools/mkfrogs.py $O/gen/frogs_data.h
+MENU="main badapple license report bounce reboot save frogs mathclass"
+objs=""
+for f in $MENU; do
+    $CC -O2 -I$SDK -I$O/gen -o $O/menu_$f.o psx/menu/$f.c
+    objs="$objs $O/menu_$f.o"
+done
+$LD -T 80010000 -e _start -o $O/menu.out $O/sdk/crt0.o $objs $O/gte.o $O/libpsx.a
+python3 tools/mkexe.py $O/menu.out $O/menu.exe
 # Reboot's BIOS-menu path copies the shell over 0x80030000+: its own code must sit below that
 $N/usr/bin/nm2.11 $O/menu.out | awk '/ (bios_shell|shell_hook)$/ { if ($1 >= "80030000") { print "menu: " $3 " at " $1 " would be overwritten by the BIOS shell copy"; exit 1 } }'
 mkdir -p build/disc
