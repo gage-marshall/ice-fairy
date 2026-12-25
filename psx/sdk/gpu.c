@@ -28,11 +28,11 @@
 #define TPAGE(abr) ((FONT_X / 64) | (FONT_Y / 256) << 4 | ((abr) & 3) << 5)    /* 4bpp */
 #define CLUT    ((CLUT_X / 16) | CLUT_Y << 6)
 
-#define PK_WORDS 24576
+#define PK_WORDS 65536                  /* 256 KB: two pipelined halves of about 2,000 textured quads */
 static u32 pk_buf[PK_WORDS];
 static u32 *pk, *pk_last;
 static u32 *pk_base = pk_buf, *pk_end = pk_buf + PK_WORDS;    /* this frame's list: all of pk_buf, or half */
-static int pipelined, half;
+static int pipelined, half, interval = 1;
 static u32 t_flip;
 u32 frame_flip_lines;
 static int back;                /* the buffer being drawn: 0 at y=0, 1 at y=240 */
@@ -190,6 +190,25 @@ void frame_begin(u32 clear)
     p[2] = (240 << 16) | 320;
 }
 
+void gpu_frame_interval(int n)
+{
+    interval = n < 1 ? 1 : n;
+}
+
+/* wait for the VSync that shows the next frame: with an interval of n, the first one at least n - 1
+   frames' worth of scanlines after the last flip (so a frame that overran by a little still waits for a
+   fresh one, and the pace stays even) */
+static void vsync_paced(void)
+{
+    if (interval > 1) {
+        while (((T1_CNT - t_flip) & 0xFFFF) < (u32)(interval - 1) * 263 - 20)
+            if (gpu_idle)
+                gpu_idle();
+        I_STAT = ~1;                        /* a VBlank seen during the work does not count */
+    }
+    vsync();
+}
+
 void gpu_pipeline(int on)
 {
     gpu_wait();
@@ -209,7 +228,7 @@ static void frame_end_pipelined(void)
     frame_cpu_lines = (t0 - t_begin) & 0xFFFF;
     gpu_wait();
     frame_gpu_lines = (T1_CNT - t0) & 0xFFFF;   /* here: how long the CPU waited for the GPU */
-    vsync();
+    vsync_paced();
     GP1 = 0x05000000 | (back ? 0 : 240) << 10;  /* the frame the GPU just finished */
     t1 = T1_CNT;
     frame_flip_lines = (t1 - t_flip) & 0xFFFF;
@@ -238,7 +257,7 @@ void frame_end(void)
     D2_CHCR = 0x01000401;                   /* to the GPU, linked list, start */
     gpu_wait();
     frame_gpu_lines = (T1_CNT - t0) & 0xFFFF;
-    vsync();
+    vsync_paced();
     GP1 = 0x05000000 | (back ? 240 : 0) << 10;
     frame_flip_lines = (T1_CNT - t_flip) & 0xFFFF;
     t_flip = T1_CNT;

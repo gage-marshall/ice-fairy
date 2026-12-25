@@ -39,7 +39,7 @@ All of it is polled: no interrupts, no BIOS after start-up except `printf`.
   - **Frames:** `gpu_init`, `frame_begin(clear)`, `frame_end`. `frame_cpu_lines` and `frame_gpu_lines` time
     the last frame in scanlines (263 = one frame), `frame_flip_lines` the time between frames shown.
   - **Pipelining:** `gpu_pipeline(1)` lets the GPU draw one frame while the CPU builds the next; each frame
-    gets half the 96 KB packet buffer. Anything a list points into (an ordering table) needs two copies,
+    gets half the 256 KB packet buffer. Anything a list points into (an ordering table) needs two copies,
     alternated by `frame_count & 1`.
   - **Ordering tables:** `ot_clear` (by DMA channel 6), `prim_ot(ot, z, words)`, `ot_draw`. Bucket
     `n-1` is drawn first: put far things at high z.

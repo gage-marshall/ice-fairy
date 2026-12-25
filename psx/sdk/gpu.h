@@ -40,6 +40,8 @@ extern u32 frame_flip_lines;    /* scanlines between the last two frames shown: 
    previous frame; the CPU builds the next frame meanwhile. Each frame gets half the packet buffer. Data a
    list points into (an ordering table) must not be reused the next frame: keep two and alternate. */
 void gpu_pipeline(int on);
+/* Show a new frame every n VSyncs: 2 is a steady 30 fps (time movement per frame accordingly) */
+void gpu_frame_interval(int n);
 /* the last frame's timing in scanlines (root counter 1 on hblank; 263 lines = one NTSC frame):
    building primitives (frame_begin to frame_end) and the GPU drawing them */
 extern u32 frame_cpu_lines, frame_gpu_lines;
