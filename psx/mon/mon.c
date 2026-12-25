@@ -27,6 +27,7 @@ extern void scr_line(int row, char *s);
 #define GP0      (*(volatile unsigned long *)0xBF801810)
 #define GPUREAD  (*(volatile unsigned long *)0xBF801810)
 #define GPUSTAT  (*(volatile unsigned long *)0xBF801814)
+#define D2_CHCR  (*(volatile unsigned long *)0xBF8010A8)
 #define A_TABLE  ((volatile unsigned long *)0xA0000200)
 #define B_TABLE  ((volatile unsigned long *)0xA0000874)
 #define VEC_GENERAL ((volatile unsigned long *)0xA0000080)
@@ -180,6 +181,8 @@ static void cmd_vram(unsigned long tag, unsigned long xy, unsigned long wh)
     unsigned long words, n;
 
     words = ((wh & 0xFFFF) * (wh >> 16) + 1) >> 1;
+    while (D2_CHCR & 0x01000000)        /* a program's list DMA still running: GPUSTAT reads "ready" */
+        ;                               /* between its primitives, and our words would land mid-list */
     while (!(GPUSTAT & 0x04000000))     /* ready for a command */
         ;
     GP0 = 0x01000000;                   /* clear the texture cache */

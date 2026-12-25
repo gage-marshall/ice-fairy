@@ -35,6 +35,11 @@ void gpu_init(void);
 void frame_begin(u32 clear);    /* start a frame in the back buffer, cleared to a colour */
 void frame_end(void);           /* send it, wait for the GPU and VSync, show it */
 extern u32 frame_count;
+extern u32 frame_flip_lines;    /* scanlines between the last two frames shown: 263 = 60 fps */
+/* Pipelined drawing: frame_end starts this frame's list and returns while the GPU draws it, showing the
+   previous frame; the CPU builds the next frame meanwhile. Each frame gets half the packet buffer. Data a
+   list points into (an ordering table) must not be reused the next frame: keep two and alternate. */
+void gpu_pipeline(int on);
 /* the last frame's timing in scanlines (root counter 1 on hblank; 263 lines = one NTSC frame):
    building primitives (frame_begin to frame_end) and the GPU drawing them */
 extern u32 frame_cpu_lines, frame_gpu_lines;
@@ -48,6 +53,12 @@ void sprite4(int x, int y, int w, int h, int vram_x, int vram_y, int clut_x, int
 int gpu_version(void);          /* 2: 208-pin GPU; 0: the old 160-pin one */
 
 u32 *prim(int words);           /* reserve a primitive in this frame's list */
+/* Ordering tables: n buckets, drawn from ot[n-1] (far) down to ot[0] (near). ot_clear links the empty
+   buckets by DMA channel 6 (OTC); prim_ot reserves a primitive in bucket z; ot_draw splices the table
+   into this frame's list at this point, so prim() after it draws over the whole table. */
+void ot_clear(u32 *ot, int n);
+u32 *prim_ot(u32 *ot, int z, int words);
+void ot_draw(u32 *ot, int n);
 void blend_mode(int mode);      /* for untextured semi-transparent primitives */
 
 void quad_grad(int x0, int y0, int x1, int y1, u32 c0, u32 c1, u32 c2, u32 c3, int blend);

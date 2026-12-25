@@ -63,6 +63,14 @@ done
 $LD -T 80010000 -e _start -o $O/menu.out $O/crt0.o $O/menu_main.o $O/menu_gpu.o $O/menu_pad.o \
     $O/menu_cd.o $O/menu_badapple.o $O/menu_license.o $O/menu_report.o $O/menu_bounce.o $O/menu_reboot.o $O/menu_spu.o $O/menu_save.o $O/menu_frogs.o $O/menu_mathclass.o $O/gte.o $O/bios.o
 python3 tools/mkexe.py $O/menu.out $O/menu.exe
+
+# Ice Knot: a GTE + SPU demo (psx/fx), built from the menu's GPU, pad and SPU runtime
+python3 tools/mkfx.py $O/gen/fx_data.h
+$CC -O2 -Ipsx/menu -I$O/gen -o $O/fx_main.o psx/fx/main.c
+$CC -o $O/fx_gte3d.o psx/fx/gte3d.s
+$LD -T 80010000 -e _start -o $O/fx.out $O/crt0.o $O/fx_main.o $O/menu_gpu.o $O/menu_pad.o $O/menu_spu.o \
+    $O/fx_gte3d.o $O/bios.o
+python3 tools/mkexe.py $O/fx.out $O/fx.exe
 # Reboot's BIOS-menu path copies the shell over 0x80030000+: its own code must sit below that
 $N/usr/bin/nm2.11 $O/menu.out | awk '/ (bios_shell|shell_hook)$/ { if ($1 >= "80030000") { print "menu: " $3 " at " $1 " would be overwritten by the BIOS shell copy"; exit 1 } }'
 mkdir -p build/disc

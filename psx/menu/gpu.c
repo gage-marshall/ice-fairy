@@ -12,6 +12,9 @@
 #define D2_BCR  (*(volatile u32 *)0x1F8010A4)
 #define D2_CHCR (*(volatile u32 *)0x1F8010A8)
 #define DPCR    (*(volatile u32 *)0x1F8010F0)
+#define D6_MADR (*(volatile u32 *)0x1F8010E0)
+#define D6_BCR  (*(volatile u32 *)0x1F8010E4)
+#define D6_CHCR (*(volatile u32 *)0x1F8010E8)
 #define I_STAT  (*(volatile u32 *)0x1F801070)
 #define I_MASK  (*(volatile u32 *)0x1F801074)
 #define T1_CNT  (*(volatile u32 *)0x1F801110)
@@ -27,6 +30,10 @@
 #define PK_WORDS 24576
 static u32 pk_buf[PK_WORDS];
 static u32 *pk, *pk_last;
+static u32 *pk_base = pk_buf, *pk_end = pk_buf + PK_WORDS;    /* this frame's list: all of pk_buf, or half */
+static int pipelined, half;
+static u32 t_flip;
+u32 frame_flip_lines;
 static int back;                /* the buffer being drawn: 0 at y=0, 1 at y=240 */
 u32 frame_count;
 u32 frame_cpu_lines, frame_gpu_lines;
@@ -114,7 +121,7 @@ u32 *prim(int words)
 {
     u32 *p = pk;
 
-    if (pk + words + 1 >= pk_buf + PK_WORDS)
+    if (pk + words + 1 >= pk_end)
         return 0;
     *p = (u32)words << 24 | 0x00FFFFFF;
     if (pk_last)
@@ -127,13 +134,46 @@ u32 *prim(int words)
 static u32 dummy[16];
 #define PRIM(n) (prim(n) ? pk_last + 1 : dummy)
 
+void ot_clear(u32 *ot, int n)
+{
+    DPCR |= 0x08000000;                     /* DMA channel 6 (OTC) on */
+    D6_MADR = (u32)&ot[n - 1];
+    D6_BCR = n;
+    D6_CHCR = 0x11000002;                   /* start, backwards: ot[i] -> &ot[i-1], ot[0] = end marker */
+    while (D6_CHCR & 0x01000000)
+        ;
+}
+
+u32 *prim_ot(u32 *ot, int z, int words)
+{
+    u32 *p = pk;
+
+    if (pk + words + 1 >= pk_end)
+        return dummy;
+    *p = (u32)words << 24 | (ot[z] & 0x00FFFFFF);
+    ot[z] = (ot[z] & 0xFF000000) | ((u32)p & 0x00FFFFFF);
+    pk += words + 1;
+    return p + 1;
+}
+
+void ot_draw(u32 *ot, int n)
+{
+    if (pk_last)
+        *pk_last = (*pk_last & 0xFF000000) | ((u32)&ot[n - 1] & 0x00FFFFFF);
+    pk_last = &ot[0];                       /* the table ends at ot[0]: the next prim() links from there */
+}
+
 void frame_begin(u32 clear)
 {
     u32 *p;
     int y = back ? 240 : 0;
 
     t_begin = T1_CNT;
-    pk = pk_buf;
+    if (pipelined) {
+        pk_base = pk_buf + half * (PK_WORDS / 2);
+        pk_end = pk_base + PK_WORDS / 2;
+    }
+    pk = pk_base;
     pk_last = 0;
     p = PRIM(6);
     p[0] = 0xE1000000 | 1 << 9 | 1 << 10 | TPAGE(0);   /* dither, draw to the displayed area allowed */
@@ -148,20 +188,58 @@ void frame_begin(u32 clear)
     p[2] = (240 << 16) | 320;
 }
 
+void gpu_pipeline(int on)
+{
+    gpu_wait();
+    pipelined = on;
+    half = 0;
+    pk_base = pk_buf;
+    pk_end = pk_buf + PK_WORDS;
+}
+
+/* pipelined: wait for the GPU to finish the previous frame's list, show that frame at VSync, then start
+   this one's list and return while the GPU draws it */
+static void frame_end_pipelined(void)
+{
+    u32 t0, t1;
+
+    t0 = T1_CNT;
+    frame_cpu_lines = (t0 - t_begin) & 0xFFFF;
+    gpu_wait();
+    frame_gpu_lines = (T1_CNT - t0) & 0xFFFF;   /* here: how long the CPU waited for the GPU */
+    vsync();
+    GP1 = 0x05000000 | (back ? 0 : 240) << 10;  /* the frame the GPU just finished */
+    t1 = T1_CNT;
+    frame_flip_lines = (t1 - t_flip) & 0xFFFF;
+    t_flip = t1;
+    D2_MADR = (u32)pk_base;
+    D2_BCR = 0;
+    D2_CHCR = 0x01000401;
+    back ^= 1;
+    half ^= 1;
+    frame_count++;
+}
+
 void frame_end(void)
 {
     u32 t0;
 
+    if (pipelined) {
+        frame_end_pipelined();
+        return;
+    }
     gpu_wait();
     t0 = T1_CNT;
     frame_cpu_lines = (t0 - t_begin) & 0xFFFF;
-    D2_MADR = (u32)pk_buf;
+    D2_MADR = (u32)pk_base;
     D2_BCR = 0;
     D2_CHCR = 0x01000401;                   /* to the GPU, linked list, start */
     gpu_wait();
     frame_gpu_lines = (T1_CNT - t0) & 0xFFFF;
     vsync();
     GP1 = 0x05000000 | (back ? 240 : 0) << 10;
+    frame_flip_lines = (T1_CNT - t_flip) & 0xFFFF;
+    t_flip = T1_CNT;
     back ^= 1;
     frame_count++;
 }
