@@ -53,9 +53,15 @@ static void gpu_wait(void)
             gpu_idle();
 }
 
+/* Wait for VBlank. The kernel's interrupt handler acknowledges VBlank (root counter 3) whenever any
+   interrupt passes through it, masked or not, so with the monitor's pipe interrupt busy the bit can be
+   gone before we see it; under steady pipe traffic, every frame. A frame's worth of scanlines (263) in
+   here without it means one went by unseen: stop waiting, a frame late at worst instead of forever. */
 static void vsync(void)
 {
-    while (!(I_STAT & 1))
+    u32 t0 = T1_CNT;
+
+    while (!(I_STAT & 1) && ((T1_CNT - t0) & 0xFFFF) < 264)
         if (gpu_idle)
             gpu_idle();
     I_STAT = ~1;
