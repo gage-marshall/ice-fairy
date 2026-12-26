@@ -114,8 +114,9 @@ clear it. It is traced in the SCPH-5501's CD firmware (`sc430930`); SCPH-7500 an
 and are unverified.
 
 **On hardware (SCPH-5501, 2026-12-24):** boots Castlevania: SotN and the Cirno disc from CD-R. That console
-has a modchip, so GetID passed and only the licensed path ran. **The unlock walk has not run on hardware
-yet**: that needs a stock console.
+has a modchip, so GetID passed and only the licensed path ran. **On a stock console (2026-12-26):** a second
+builder, with their own board and an unchipped console, booted a burned disc through DISCBOOT, so the unlock
+walk works on hardware. SCPH-7500 and later drives remain unverified.
 
 **Logging:** `build/psx/discboot_log.bin` is the same loader built with `-DDISCBOOT_LOG`. It writes every
 CD command and its first reply, GetID's verdict, each unlock attempt and each sector read to the board's
