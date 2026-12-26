@@ -2,6 +2,7 @@
 build/
 __pycache__/
 .venv/
+.venv-cad/
 
 # the NEWS-OS disc's packages, for building newscc (Sony's: never commit them)
 ref/

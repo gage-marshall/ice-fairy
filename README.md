@@ -88,6 +88,7 @@ Then `psx/build.sh` builds stage 0, the monitor, the SDK, every app, the menu an
 | `psx/sdk`, `psx/apps` | the SDK, and programs built with it (Frostdelve, Ice Knot, ...) | [SDK](docs/sdk.md) |
 | `psx/menu`, `tools/disc` | the boot disc and its menu | [disc](docs/disc.md) |
 | `tools/psxpipe` | the host side: the link, the monitor protocol, the MCP server | [monitor](docs/monitor.md) |
+| `tools/mkcase.py` | a two-part printed case for the board, generated from its KiCad geometry | [case](docs/case.md) |
 | `emu/` | the PCSX-Redux shim | |
 
 ## License
