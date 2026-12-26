@@ -5,7 +5,8 @@
 # at build/newscc: a prebuilt one (NEWSCC=<prefix>, or build/newscc made a link to one), or built here
 # by the newscc submodule from the NEWS-OS disc's CC.211 (and optional MAN) placed in ref/newsos/.
 #
-#   sdk_build         build/psx/libpsx.a (+ sdk/crt0.o): gpu pad spu cd gte mat sys host and the BIOS calls
+#   sdk_build         build/psx/libpsx.a (+ sdk/crt0.o): gpu pad spu cd gte mat sys host and the BIOS calls;
+#                     SDK_CFLAGS, if set, is passed to their C (e.g. -DPK_WORDS=n: gpu.c's list buffer)
 #   app_build NAME    psx/apps/NAME/*.c *.s -> build/psx/NAME.exe; its assets.py, if any, writes
 #                     build/psx/gen/NAME/assets.h first
 N=${NEWSCC:-build/newscc}
@@ -40,7 +41,7 @@ print('};')" > $O/gen/sin1k.h
     $CC -o $O/sdk/gte.o $SDK/gte.s
     $CC -o $O/sdk/hostcall.o $SDK/host.s
     for f in gpu pad spu cd mat sys host; do
-        $CC -O2 -I$SDK -I$O/gen -o $O/sdk/$f.o $SDK/$f.c
+        $CC -O2 $SDK_CFLAGS -I$SDK -I$O/gen -o $O/sdk/$f.o $SDK/$f.c
     done
     rm -f $O/libpsx.a
     $N/usr/bin/ar2.11 crs $O/libpsx.a $O/sdk/gpu.o $O/sdk/pad.o $O/sdk/spu.o $O/sdk/cd.o $O/sdk/mat.o \

@@ -69,6 +69,7 @@ u32 *prim(int words);           /* reserve a primitive in this frame's list */
    then prim_close links them into the list: first and last are the first and last tags, end the word
    after the last node. last 0 means nothing was written. */
 u32 *prim_open(int words);
+int prim_used(void);                    /* words of this frame's list so far (PK_WORDS: gpu.c) */
 void prim_close(u32 *first, u32 *last, u32 *end);
 /* Ordering tables: n buckets, drawn from ot[n-1] (far) down to ot[0] (near). ot_clear links the empty
    buckets by DMA channel 6 (OTC); prim_ot reserves a primitive in bucket z; ot_draw splices the table

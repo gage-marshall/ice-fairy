@@ -28,7 +28,9 @@
 #define TPAGE(abr) ((FONT_X / 64) | (FONT_Y / 256) << 4 | ((abr) & 3) << 5)    /* 4bpp */
 #define CLUT    ((CLUT_X / 16) | CLUT_Y << 6)
 
+#ifndef PK_WORDS                        /* a program may set its own (SDK_CFLAGS=-DPK_WORDS=n, n a multiple of 2) */
 #define PK_WORDS 65536                  /* 256 KB: two pipelined halves of about 2,000 textured quads */
+#endif
 static u32 pk_buf[PK_WORDS];
 static u32 *pk, *pk_last;
 static u32 *pk_base = pk_buf, *pk_end = pk_buf + PK_WORDS;    /* this frame's list: all of pk_buf, or half */
@@ -186,6 +188,11 @@ u32 *prim(int words)
     pk_last = p;
     pk += words + 1;
     return p + 1;
+}
+
+int prim_used(void)                     /* words of the list this frame so far, to size PK_WORDS by */
+{
+    return (int)(pk - pk_base);
 }
 
 u32 *prim_open(int words)
