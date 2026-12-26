@@ -50,6 +50,10 @@ extern u32 boot_imask;          /* the interrupt mask the BIOS left us, before g
 
 extern void (*gpu_idle)(void);  /* called while waiting for the GPU or VSync (CD streaming) */
 void upload(int x, int y, int w, int h, u32 *data);    /* to VRAM; w in halfwords, w*h/2 words a multiple of 16 */
+/* the same at the frame's end (frame_end), when the GPU is idle: no wait on the frame it is drawing.
+   data must stay unchanged until then; a later call for the same rectangle replaces an earlier one */
+void upload_later(int x, int y, int w, int h, u32 *data);
+void upload_flush(void);                /* do the put-off uploads now, before their data is reused */
 /* a 4bpp texture as a screen rectangle (w <= 256: one texture page, starting at vram_x, a multiple of 64) */
 void sprite4(int x, int y, int w, int h, int vram_x, int vram_y, int clut_x, int clut_y);
 

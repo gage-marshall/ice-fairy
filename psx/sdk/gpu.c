@@ -67,7 +67,56 @@ static void vsync(void)
     I_STAT = ~1;
 }
 
+/* uploads put off to the frame's end, when the GPU has finished the last frame and not yet started
+   this one: no wait for it. data must stay as it is until then */
+#define LATER   8
+static struct { short x, y, w, h; unsigned long *data; } later[LATER];
+static int nlater;
+
+static void do_upload(int x, int y, int w, int h, u32 *data);
+
+void upload_later(int x, int y, int w, int h, u32 *data)
+{
+    int i;
+
+    for (i = 0; i < nlater; i++)        /* a newer one for the same place replaces it */
+        if (later[i].x == x && later[i].y == y && later[i].w == w && later[i].h == h) {
+            later[i].data = data;
+            return;
+        }
+    if (nlater == LATER) {
+        do_upload(x, y, w, h, data);
+        return;
+    }
+    later[nlater].x = (short)x, later[nlater].y = (short)y, later[nlater].w = (short)w, later[nlater].h = (short)h;
+    later[nlater].data = data;
+    nlater++;
+}
+
+void upload_flush(void)                 /* the put-off uploads now (waiting for the GPU) */
+{
+    int i;
+
+    for (i = 0; i < nlater; i++)
+        do_upload(later[i].x, later[i].y, later[i].w, later[i].h, later[i].data);
+    nlater = 0;
+}
+
+static void flush_later(void)           /* with the GPU idle */
+{
+    int i;
+
+    for (i = 0; i < nlater; i++)
+        do_upload(later[i].x, later[i].y, later[i].w, later[i].h, later[i].data);
+    nlater = 0;
+}
+
 void upload(int x, int y, int w, int h, u32 *data)   /* w in halfwords; w*h/2 words, a multiple of 16 */
+{
+    do_upload(x, y, w, h, data);
+}
+
+static void do_upload(int x, int y, int w, int h, u32 *data)
 {
     gpu_wait();
     GP0 = 0x01000000;                       /* flush the texture cache */
@@ -259,6 +308,7 @@ static void frame_end_pipelined(void)
     frame_cpu_lines = (t0 - t_begin) & 0xFFFF;
     gpu_wait();
     frame_gpu_lines = (T1_CNT - t0) & 0xFFFF;   /* here: how long the CPU waited for the GPU */
+    flush_later();
     vsync_paced();
     GP1 = 0x05000000 | (back ? 0 : 240) << 10;  /* the frame the GPU just finished */
     t1 = T1_CNT;
@@ -281,6 +331,7 @@ void frame_end(void)
         return;
     }
     gpu_wait();
+    flush_later();
     t0 = T1_CNT;
     frame_cpu_lines = (t0 - t_begin) & 0xFFFF;
     D2_MADR = (u32)pk_base;
