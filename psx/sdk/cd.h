@@ -2,6 +2,8 @@
  * CD-ROM, polled (interrupts stay masked): plain reads, ISO 9660 lookup, and streaming with XA
  * ADPCM audio played by the controller straight into the SPU.
  */
+int cd_init(void);                                 /* after a reset: Init, then wait (seconds) for the drive to
+                                                      spin up and judge the disc; 0 with a readable disc */
 int cd_read(int lba, int n, void *buf);            /* 2048-byte sectors; 0 on success */
 int cd_find(char *name, int *lba, int *size);      /* "NAME.EXT;1" in the root; 0 if found */
 

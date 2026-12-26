@@ -85,6 +85,10 @@ static void read_sector(void *dst)
     CD_REG3 = 0x80;                     /* want data */
     for (t = 0; t < 100000 && !(CD_STAT & 0x40); t++)
         ;
+    /* the bus timing the kernel sets before every CD DMA (a reset leaves 0x20843 and 0x31125): without
+       the recovery period a real drive's data FIFO drops or repeats bytes (see mon/discboot.c) */
+    *(volatile u32 *)0x1F801018 = 0x00020943;  /* CD-ROM delay */
+    *(volatile u32 *)0x1F801020 = 0x0000132C;  /* COM_DELAY */
     DPCR |= 0x00008000;                 /* DMA channel 3 on */
     D3_MADR = (u32)dst;
     D3_BCR = (1 << 16) | 512;
@@ -139,6 +143,35 @@ static int pause(void)
         f = wait_irq();
     }
     return f;
+}
+
+/*
+ * A program started over the board after a reset finds the drive starting again: spinning up and
+ * checking the disc, which takes seconds, with no BIOS boot to wait for it. As mon/discboot.c does:
+ * GetStat twice (the lid latch), Init, then GetID until the drive decides (INT2 licensed; INT5 with
+ * the disc-missing bit clear is a disc that failed the check, which a modchip's console still reads).
+ */
+int cd_init(void)
+{
+    int tries, f;
+    long d;
+
+    cmd(C_GETSTAT, 0, 0);
+    cmd(C_GETSTAT, 0, 0);
+    if (cmd(0x0A, 0, 0) == 3)           /* Init: INT3, then INT2 once done */
+        wait_irq();
+    for (tries = 0; tries < 400; tries++) {     /* ~50 ms each: up to 20 s */
+        if (cmd(0x1A, 0, 0) == 3) {     /* GetID */
+            f = wait_irq();
+            if (f == 2)
+                return 0;
+            if (f == 5 && resp_n >= 8)
+                return resp[1] & 0x40 ? -1 : 0;
+        }
+        for (d = 0; d < 1000000; d++)
+            ;
+    }
+    return -1;
 }
 
 int cd_read(int lba, int n, void *buf)
