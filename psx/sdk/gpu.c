@@ -187,6 +187,15 @@ void ot_draw(u32 *ot, int n)
     pk_last = &ot[0];                       /* the table ends at ot[0]: the next prim() links from there */
 }
 
+static int clear_x, clear_y, clear_w = 320, clear_h = 240;
+
+/* the part of the screen frame_begin clears; the rest keeps what the last frame drawn to that buffer left
+   there (x and w are rounded to 16, as the fill command does) */
+void frame_clear_area(int x, int y, int w, int h)
+{
+    clear_x = x, clear_y = y, clear_w = w, clear_h = h;
+}
+
 void frame_begin(u32 clear)
 {
     u32 *p;
@@ -208,8 +217,8 @@ void frame_begin(u32 clear)
     p[5] = 0;                                           /* NOP */
     p = PRIM(3);
     p[0] = 0x02000000 | clear;
-    p[1] = y << 16;
-    p[2] = (240 << 16) | 320;
+    p[1] = (y + clear_y) << 16 | clear_x;
+    p[2] = clear_h << 16 | clear_w;
 }
 
 void gpu_frame_interval(int n)

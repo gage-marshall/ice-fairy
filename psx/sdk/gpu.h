@@ -33,6 +33,7 @@ typedef unsigned char u8;
 
 void gpu_init(void);
 void frame_begin(u32 clear);    /* start a frame in the back buffer, cleared to a colour */
+void frame_clear_area(int x, int y, int w, int h);  /* what frame_begin clears; default the whole screen */
 void frame_end(void);           /* send it, wait for the GPU and VSync, show it */
 extern u32 frame_count;
 extern u32 frame_flip_lines;    /* scanlines between the last two frames shown: 263 = 60 fps */
