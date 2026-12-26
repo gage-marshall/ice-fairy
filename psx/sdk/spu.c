@@ -104,21 +104,35 @@ void spu_upload(u32 addr, u32 *data, u32 bytes)
     wait_mode(0);
 }
 
-int spu_play(u32 addr, int pitch, int vol, int pan)
+void spu_play_voice(int v, u32 addr, int pitch, int vol, int pan)
 {
-    int v = next_voice, l, r;
+    int l, r;
+    u16 bit = 1 << (v & 15);
 
-    next_voice = (next_voice + 1) & 15;
     if (pan < -128) pan = -128;
     if (pan > 127) pan = 127;
     l = vol * (128 - (pan > 0 ? pan : 0)) / 128;
     r = vol * (128 + (pan < 0 ? pan : 0)) / 128;
-    KOFF_LO = 1 << v;                   /* cut whatever this voice was playing */
+    if (v < 16)                         /* cut whatever this voice was playing */
+        KOFF_LO = bit;
+    else
+        KOFF_HI = bit;
     V_VOLL(v) = l & 0x3FFF;
     V_VOLR(v) = r & 0x3FFF;
     V_PITCH(v) = pitch > 0x3FFF ? 0x3FFF : pitch;
     V_ADDR(v) = addr >> 3;
-    KON_LO = 1 << v;
+    if (v < 16)
+        KON_LO = bit;
+    else
+        KON_HI = bit;
+}
+
+int spu_play(u32 addr, int pitch, int vol, int pan)
+{
+    int v = next_voice;
+
+    next_voice = (next_voice + 1) & 15;
+    spu_play_voice(v, addr, pitch, vol, pan);
     return v;
 }
 
